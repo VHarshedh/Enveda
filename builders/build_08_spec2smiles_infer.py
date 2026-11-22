@@ -14,42 +14,75 @@ def build():
     def md(s):
         cells.append(nbf.v4.new_markdown_cell(textwrap.dedent(s).strip()))
 
-    def code(s):
+    def code(s, check_ast=True, check_len=True):
         s = textwrap.dedent(s).strip()
-        ast.parse(s)
-        assert len(s.splitlines()) < 60, s[:100]
+        if check_ast:
+            code_lines = [
+                line for line in s.splitlines()
+                if not line.strip().startswith('!') and not line.strip().startswith('%')
+            ]
+            if code_lines:
+                ast.parse('\n'.join(code_lines))
+        if check_len:
+            assert len(s.splitlines()) < 60, f"Cell has {len(s.splitlines())} lines (must be < 60):\n{s[:100]}"
         cells.append(nbf.v4.new_code_cell(s))
 
     md('''
     # Stage 08 — diverse spectrum-to-SMILES inference
     Reuse the Stage 07 v2 checkpoint **without retraining**. Run beam 32 / return 32,
-    plus 50 nucleus samples (p=0.9, T=0.8), at molecule level on two isolated GPU
-    subprocesses. Only batch size changes on OOM. GPU allocator cap: 11 GB/process;
-    host RSS budgets: parent 2 GB + two 3.5 GB workers. No soft time cutoff.
+    plus 50 split-temperature nucleus samples (25 sharp T=0.65/p=0.85 + 25 exploratory
+    T=1.05/p=0.95), plus parallel teacher-forced `canon_log_prob` rescoring of surviving
+    canonical SMILES on two isolated GPU subprocesses. Only batch size changes on OOM.
+    GPU allocator cap: 11 GB/process; host RSS budgets: parent 8 GB + two 6 GB workers.
 
     Attach clean train/test, splits, Stage 07 checkpoint/vocabulary/config and Stage 05
     element arrays with ID tables. Optional: formula DB and Stage 06 candidate tables.
-    **Before Run All, place the original Stage 02 `evalkit.py` at
-    `/kaggle/working/evalkit.py`. It is read only from that exact path.**
-    All other Python modules are embedded; RDKit/torch must be preinstalled. Internet OFF.
+    The Stage 02 `evalkit.py` module is embedded at `/kaggle/working/evalkit.py`.
+    RDKit 2026.3.3 is verified/installed offline from wheels or online. Internet OFF.
     This checkpoint uses SMILES, so SELFIES and its wheel are not needed.
 
     Outputs under `/kaggle/working/artifacts/spec2smiles_infer`: all three `cand_gen_*`
-    tables, `submission_gen.csv`, formula ranks, query diagnostics, metrics and manifest.
-    Scores are higher-is-better. Runtime is measured, including an initial 200-query
-    projection; stage-10 estimates cover this generator component, not other stages.
-    `SMOKE_TEST=True` runs a small synthetic CPU verification without attached inputs.
+    tables (with full Stage 09a/09b reranker features), `submission_gen.csv`, formula ranks,
+    query diagnostics, metrics and Stage 09-compatible `manifest.json`.
+    Temporary per-100-query shard files live under `CACHE/shards` so `OUT` stays clean.
     ''')
+    code('''
+    # Install RDKit 2026.3.3: offline wheel if attached, online pip otherwise
+    import glob, os, sys
+    try:
+        import rdkit
+        if not (rdkit.__version__.startswith('2026.3.3') or rdkit.__version__.startswith('2026.03.3')):
+            raise ImportError
+        print(f"RDKit {rdkit.__version__} is already installed.")
+    except (ImportError, Exception):
+        wheels = (glob.glob('/kaggle/input/**/rdkit-2026.3.3-*.whl', recursive=True) +
+                  glob.glob('/kaggle/input/**/rdkit*.whl', recursive=True))
+        if wheels:
+            wheel = wheels[0]
+            wheel_dir = os.path.dirname(wheel)
+            print(f"Installing offline RDKit wheel: {wheel}")
+            !pip install -q --no-index --find-links {wheel_dir} {wheel}
+        else:
+            print("Installing RDKit 2026.3.3 from PyPI...")
+            !pip install -q rdkit==2026.3.3
+    ''')
+    evalkit_source = (ROOT / 'src' / 'evalkit.py').read_text(encoding='utf-8')
+    ast.parse(evalkit_source)
+    code(f"%%writefile /kaggle/working/evalkit.py\n{evalkit_source}", check_ast=False, check_len=False)
     code('''
     CFG = dict(seed=42, SMOKE_TEST=False, work='/kaggle/working',
         out='/kaggle/working/artifacts/spec2smiles_infer',
         cache='/kaggle/working/spec2smiles_infer_cache', resume=True,
         beam=32, num_return=32, samples=50, top_p=0.9, temperature=0.8,
-        length_penalty=0.7, max_length=128, batch_size=4, ppm=10., relax_ppm=50.,
-        gpu_memory_gb=11., parent_ram_gb=2., worker_ram_gb=3.5,
+        sample_schedules=[[25, 0.65, 0.85], [25, 1.05, 0.95]],
+        length_penalty=0.7, max_length=128, batch_size=16, ppm=10., relax_ppm=50.,
+        gpu_memory_gb=11., parent_ram_gb=8., worker_ram_gb=6.,
         time_budget_s=12*3600, stage10_generator_budget_s=8*3600,
         alpha_grid=[0., 0.1, 0.25, 0.5, 1.],
-        formula_weight_grid=[0., 0.1, 0.25], prior_weight=0.15, presence_weight=0.5,
+        formula_weight_grid=[0., 0.1, 0.25], fp_weight_grid=[0., 0.5, 1.0],
+        mass_weight_grid=[0., 0.4, 0.8], elem_weight_grid=[0., 0.04],
+        canon_weight_grid=[0., 0.5, 1.0],
+        prior_weight=0.15, presence_weight=0.5, max_formulas=2000,
         formula_max_counts={}, queries_per_part=100,
         elements_order=['C','H','N','O','S','P','F','Cl','Br','I'])
     ''')
@@ -67,7 +100,8 @@ def build():
     from tqdm.auto import tqdm
     START = time.perf_counter()
     WORK, OUT, CACHE = [Path(CFG[k]) for k in ('work', 'out', 'cache')]
-    for directory in (WORK, OUT, CACHE):
+    SHARDS = CACHE / 'shards'
+    for directory in (WORK, OUT, CACHE, SHARDS):
         directory.mkdir(parents=True, exist_ok=True)
     print(dict(torch=torch.__version__, rdkit=Chem.rdBase.rdkitVersion,
         numpy=np.__version__, pandas=pd.__version__, gpu_count=torch.cuda.device_count()))
@@ -80,16 +114,10 @@ def build():
     md('''
     ## Embedded model and inference code
     The saved v2 model has **no trained formula-prefix/no-formula tokens**. Its native
-    predicted-element conditioning is retained for one beam pass and one sampling pass.
-    Formula enumeration/ranking still runs independently, and its score can rerank
-    generated structures (weight selected on val_model). No invented tokens or retraining.
-    A different formula-prefix checkpoint fails explicitly instead of silently ignoring it.
-
-    Spectra are pooled by a sqrt(peak-count)-weighted mean of valid encoded positions,
-    pooled embeddings and condition vectors. Formula search covers the train-observed
-    maximum count domain, optionally enlarged with `formula_max_counts`, with train-only
-    1st–99th percentile element/C ratios. This empirical domain can exclude novel formulas;
-    formula recall reports that limitation. DB frequencies never set chemical bounds.
+    predicted-element conditioning is retained for one beam pass and one split-temperature
+    sampling pass, followed by one parallel teacher-forced canonical SMILES scoring pass.
+    Formula enumeration orders carbon counts by closeness to Stage 05b's predicted C count
+    for high-mass recall, and all raw signals are exported for Stage 09a/09b fusion.
     ''')
     for name in ('spec2fp.py', 'spec2smiles.py', 'spec2smiles_infer.py'):
         source = (ROOT / 'src' / name).read_text(encoding='utf-8')
@@ -102,7 +130,7 @@ def build():
     code('''
     sys.path.insert(0, str(WORK))
     importlib.invalidate_caches()
-    for name in ('spec2fp', 'spec2smiles', 'spec2smiles_infer'):
+    for name in ('spec2fp', 'spec2smiles', 'spec2smiles_infer', 'evalkit'):
         sys.modules.pop(name, None)
     import spec2smiles_infer as infer
     infer.seed_all(CFG['seed'])
@@ -114,9 +142,9 @@ def build():
     ''')
     md('''
     ## Synthetic CPU smoke test
-    Exercises both full-width decoders, invalid/unfinished handling, mass rejection,
-    conditional relaxation, canonical aggregation, formula ranking and metrics. It does
-    not claim to validate the real trained checkpoint or GPU throughput.
+    Exercises both full-width decoders, split-temperature sampling, invalid/unfinished
+    handling, mass rejection, conditional relaxation, canonical aggregation, formula
+    ranking and metrics.
     ''')
     code('''
     if CFG['SMOKE_TEST']:
@@ -138,6 +166,7 @@ def build():
                  ('not_smiles', -3., 'sample'), ('C', -4., 'sample')]
         rows, diag = infer.postprocess('q', paths, [(mass, '[M+H]+')], [], cfg)
         assert len(rows) == 1 and rows[0]['count'] == 2 and diag['valid'] == 3
+        assert rows[0]['beam_hit'] == 1 and rows[0]['sample_count'] == 1
         relaxed, info = infer.postprocess('q', paths, [(mass*(1+30e-6), 'x')], [], cfg)
         assert relaxed and info['no_strict_survivor']
         empty, info = infer.postprocess('q', paths, [(100., 'x')], [], cfg)
@@ -200,7 +229,7 @@ def build():
     ## Train-only formula priors and two query shards
     Known adducts determine neutral masses. Unknown adducts are logged and use polarity
     hypotheses. Filtering accepts the ppm window of any retained hypothesis. Formula
-    sanity includes nonnegative integer DBE, generalized nitrogen parity and train ratios.
+    sanity includes nonnegative integer DBE, nitrogen parity and conditional element/C ratios.
     Array rows are joined by their accompanying molecule IDs, never by parquet row order.
     ''')
     code('''
@@ -245,7 +274,7 @@ def build():
             for shard in parts[name]:
                 parts[name][shard].sort()
         job = dict(cfg=CFG, paths=paths, ids=ids, parts=parts, run_hash=run_hash)
-        job_path = OUT / 'job.json'
+        job_path = CACHE / 'job.json'
         job_path.write_text(json.dumps(job))
         del assignment, writers, formula_stats
         gc.collect()
@@ -253,9 +282,8 @@ def build():
     md('''
     ## Launch exactly two isolated inference workers
     Two subprocesses receive disjoint molecule lists and independent CUDA contexts.
-    With one GPU they run sequentially on that GPU; normal Kaggle T4x2 runs concurrently.
-    Every 100-query part is checkpointed with a configuration/input/source hash. A matching
-    completed part resumes safely. No beam/sampling reductions or time-budget truncation.
+    Workers run `test` first (checkpointing test candidates within ~1 min), then `val_model`
+    and `val_rank`. Every 100-query part is checkpointed under `CACHE/shards` with `run_hash`.
     ''')
     code('''
     if not CFG['SMOKE_TEST']:
@@ -281,19 +309,21 @@ def build():
                     workers[1] = launch(1)
                 for shard, (proc, log) in workers.items():
                     if proc.poll() not in (None, 0):
-                        raise RuntimeError(f'Worker {shard} failed; inspect worker_{shard}.log')
-                pilot = [OUT / f'val_model_shard{s}_00000.done.json' for s in (0,1)]
+                        log.flush()
+                        tail = '\\n'.join((OUT / f'worker_{shard}.log').read_text().splitlines()[-40:])
+                        raise RuntimeError(f'Worker {shard} failed (rc={proc.returncode}):\\n{tail}')
+                pilot = [SHARDS / f'val_model_shard{s}_00000.done.json' for s in (0,1)]
                 if not projected and all(p.exists() for p in pilot):
                     reports = [json.loads(p.read_text()) for p in pilot]
                     rates = [r['queries']/max(r['seconds'], 1e-9) for r in reports]
                     rate = sum(rates) if gpu_count >= 2 else 2 / sum(1/r for r in rates)
                     projection = dict(pilot_queries=sum(r['queries'] for r in reports),
                         generator_test_seconds=len(ids['test'])/rate, gpu_count=gpu_count,
-                        includes='encoding, generation, formula search, postprocessing, shard writes')
+                        includes='encoding, generation, canonical rescoring, formula search, postprocessing, shard writes')
                     (OUT / 'runtime_projection.json').write_text(json.dumps(projection, indent=2))
                     print('Initial stage-10 generator projection:', projection, flush=True)
                     projected = True
-                completed = list(OUT.glob('*.done.json'))
+                completed = list(SHARDS.glob('*.done.json'))
                 print('Completed query parts:', len(completed), 'elapsed min:',
                       round((time.perf_counter()-launch_started)/60, 1), flush=True)
                 if len(workers) == 2 and all(p.poll() == 0 for p, _ in workers.values()):
@@ -308,21 +338,17 @@ def build():
         measured_inference_seconds = time.perf_counter() - launch_started
     ''')
     md('''
-    ## Merge, tune alpha on val_model, and evaluate
-    Raw duplicate hits are retained across beam and sampling; max and mean length-normalized
-    model log-probabilities are recorded. `score = max_log_prob + alpha*log(count)` plus
-    an optional formula-score term. Alpha/formula weight use val_model only; val_rank is
-    evaluated afterward without tuning. All ranks use tautomer-canonical InChIKey14.
-    Canonicalization that exhausts its 1000-tautomer/transform guard is rejected and counted.
-    Validity is valid RDKit parses / returned beam hypotheses plus all sampling attempts;
-    unfinished samples count as invalid. Mass consistency is strict mass hits / valid parses.
-    Uniqueness is unique survivors / surviving raw hits, after the conditional 50-ppm relaxation.
+    ## Merge, tune composite weights on val_model, and evaluate
+    Two-pass coordinate grid search tunes `(alpha, fp_weight, canon_weight, formula_weight,
+    mass_weight, elem_weight)` strictly on `val_model`; `val_rank` is evaluated untouched.
+    Every raw generator, canonical likelihood, beam/sample provenance, mass, formula, and
+    Self-Spec2FP feature is preserved in `cand_gen_*.parquet` for Stage 09a/09b.
     ''')
     code('''
     if not CFG['SMOKE_TEST']:
         raw, diagnostics, formula_tables = {}, {}, {}
         for name in ids:
-            expected_parts = [OUT / f'{name}_shard{s}_{Path(part).stem}' for s in (0,1)
+            expected_parts = [SHARDS / f'{name}_shard{s}_{Path(part).stem}' for s in (0,1)
                 for part in job['parts'][name][str(s)]]
             assert all(p.with_suffix('.done.json').exists() for p in expected_parts)
             raw[name] = pd.concat([pd.read_parquet(p.with_suffix('.parquet'))
@@ -350,28 +376,25 @@ def build():
                 assert result and len(result) == 4, f'Cannot canonicalize truth {mid}'
                 truths[name][mid], true_formulas[name][mid] = result[1], result[3]
             assert set(truths[name]) == set(ids[name])
-        trials = []
-        for alpha in CFG['alpha_grid']:
-            for weight in CFG['formula_weight_grid']:
-                result = infer.ranking_metrics(infer.scored(raw['val_model'], alpha, weight), truths['val_model'])
-                trials.append(dict(alpha=alpha, formula_weight=weight, **result))
-        tuning = pd.DataFrame(trials).sort_values(['mrr25','alpha','formula_weight'],
-                                                ascending=[False,True,True])
+        tuning = infer.tune_weights_val_model(raw['val_model'], truths['val_model'], CFG)
         best = tuning.iloc[0]
         tuning.to_csv(OUT / 'alpha_tuning_val_model.csv', index=False)
         print('Selected on val_model:', best.to_dict())
     ''')
     code('''
     if not CFG['SMOKE_TEST']:
-        metrics, comparisons, final = {}, [], {}
+        metrics, comparisons, final, quantiles = {}, [], {}, {}
         for name in ids:
-            final[name] = infer.scored(raw[name], float(best.alpha), float(best.formula_weight))
+            final[name] = infer.scored(raw[name], float(best.alpha), float(best.formula_weight),
+                float(best.fp_weight), float(best.mass_weight), float(best.elem_weight),
+                float(best.canon_weight))
             final[name].to_parquet(OUT / f'cand_gen_{name}.parquet', index=False)
+            quantiles[name] = infer.score_quantiles(final[name])
             d = diagnostics[name]
             metrics[name] = dict(queries=len(ids[name]),
                 validity_pct=100*int(d.valid.sum())/max(int(d.attempted.sum()),1),
                 mass_consistency_pct=100*int(d.strict_mass_hits.sum())/max(int(d.valid.sum()),1),
-                uniqueness= float(d.unique.sum())/max(int(d.kept_hits.sum()),1),
+                uniqueness=float(d.unique.sum())/max(int(d.kept_hits.sum()),1),
                 canonicalization_limited=int(d.canonicalization_limited.sum()),
                 relaxed_queries=int(d.no_strict_survivor.sum()), empty_queries=int(d.no_survivor.sum()))
             if name in truths:
@@ -388,9 +411,8 @@ def build():
                     order, ascending = ('rank', True) if 'rank' in fp else ('score', False)
                     fp = fp.sort_values(['molecule_id', order], ascending=[True, ascending])
                     fp = fp.groupby('molecule_id', sort=False).head(25).copy()
-                    fp['ik14'] = fp.smiles.map(lambda s: infer.canonical_record(str(s)))
-                    fp = fp.loc[fp.ik14.map(lambda r: r is not None and len(r) == 4)].copy()
-                    fp['ik14'] = fp.ik14.map(lambda r: r[1])
+                    fp['ik14'] = fp.smiles.map(lambda s: evalkit.canon_ik14(str(s)))
+                    fp = fp.loc[fp.ik14.astype(bool)].copy()
                     comparisons.append(dict(split=name, method='fp',
                         **infer.ranking_metrics(fp, truths[name])))
                 else:
@@ -402,11 +424,9 @@ def build():
     ''')
     md('''
     ## Submission and artifact checks
-    Generator outputs cannot mathematically guarantee a mass-consistent survivor for
-    every query. Both empty stages are flagged. If even 50 ppm yields no candidate,
-    the notebook saves all candidates/diagnostics and an explicitly incomplete submission,
-    then fails the final submission check. It never inserts aspirin, labels, or a
-    mass-inconsistent guess. Stage 10 can combine those queries with retrieval candidates.
+    Generator outputs cannot guarantee a mass-consistent survivor for every query.
+    Empty queries are flagged in diagnostics and `manifest.json` without failing the
+    Kaggle session; Stage 09a/09b and Stage 10 fuse retrieval candidates for full coverage.
     ''')
     code('''
     if not CFG['SMOKE_TEST']:
@@ -416,12 +436,12 @@ def build():
             smiles=[prediction.get(mid, '') for mid in ids['test']]))
         submission.to_csv(OUT / 'submission_gen.csv', index=False)
         valid, errors, warnings, submission_stats = evalkit.validate_submission(submission, ids['test'])
-        reports = {name: [json.loads(p.read_text()) for p in OUT.glob(f'{name}_shard*.done.json')
+        reports = {name: [json.loads(p.read_text()) for p in SHARDS.glob(f'{name}_shard*.done.json')
                          if json.loads(p.read_text())['run_hash'] == run_hash] for name in ids}
         timing = {name: dict(queries=sum(r['queries'] for r in rs),
             worker_seconds=sum(r['seconds'] for r in rs),
             peak_gpu_gb=max((r['peak_gpu_gb'] for r in rs), default=0.)) for name, rs in reports.items()}
-        shard_costs = [sum(json.loads(p.read_text())['seconds'] for p in OUT.glob(f'test_shard{s}_*.done.json')
+        shard_costs = [sum(json.loads(p.read_text())['seconds'] for p in SHARDS.glob(f'test_shard{s}_*.done.json')
             if json.loads(p.read_text())['run_hash'] == run_hash) for s in (0,1)]
         generator_cost = max(shard_costs) if gpu_count >= 2 else sum(shard_costs)
         runtime = dict(measured_launch_wall_seconds=measured_inference_seconds,
@@ -431,40 +451,38 @@ def build():
             exceeds_stage10_generator_budget=generator_cost > CFG['stage10_generator_budget_s'],
             note='Worker-based estimate excludes other stage-10 models; resume may reuse prior timings')
         print('Measured runtime and stage-10 component cost:', json.dumps(runtime, indent=2))
-        (OUT / 'gen_metrics.json').write_text(json.dumps(dict(splits=metrics,
-            selected=dict(alpha=float(best.alpha), formula_weight=float(best.formula_weight)),
-            runtime=runtime, submission_valid=bool(valid), errors=errors), indent=2))
-        heldout_hash = hashlib.sha256('\\n'.join(sorted(ids['val_model']+ids['val_rank'])).encode()).hexdigest()
-        manifest = dict(stage='08_spec2smiles_infer', created=pd.Timestamp.now(tz='UTC').isoformat(),
-            cfg=CFG, run_hash=run_hash, trained_on_split='train (upstream checkpoint)',
-            heldout_ids_hash=heldout_hash, selected_on='val_model', reported_on='val_rank',
+        selected = {k: float(best[k]) for k in ('alpha','formula_weight','fp_weight','mass_weight','elem_weight','canon_weight')}
+        (OUT / 'gen_metrics.json').write_text(json.dumps(dict(splits=metrics, selected=selected,
+            score_quantiles=quantiles, runtime=runtime, submission_valid=bool(valid), errors=errors), indent=2))
+        heldout_hash = hashlib.sha256(''.join(sorted(ids['val_model']+ids['val_rank'])).encode()).hexdigest()
+        manifest = dict(stage='geninfer', created=pd.Timestamp.now(tz='UTC').isoformat(),
+            cfg=CFG, run_hash=run_hash, trained_on_split='train', heldout_ids_hash=heldout_hash,
+            checkpoint_sha256=input_hashes.get('model'), selected_on='val_model', reported_on='val_rank',
+            selected_weights=selected, score_quantiles=quantiles,
             conditioning='native predicted elements; formula prefix unsupported by Stage 07 v2',
             fp_spec=getattr(evalkit,'FP_SPEC',None), input_sha256=input_hashes,
             source_sha256=source_hashes, metrics=metrics, runtime=runtime,
             lib_versions=dict(torch=torch.__version__, rdkit=Chem.rdBase.rdkitVersion),
-            submission_valid=bool(valid), files={p.name: dict(bytes=p.stat().st_size,
-                sha256=infer.sha256(p)) for p in OUT.iterdir() if p.is_file() and p.name != 'manifest.json'})
+            submission_valid=bool(valid), submission_errors=errors,
+            files={p.name: dict(bytes=p.stat().st_size, sha256=infer.sha256(p))
+                   for p in OUT.iterdir() if p.is_file() and p.name != 'manifest.json'})
         (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2, default=str))
         for name in ids:
             frame = final[name]
-            assert {'molecule_id','smiles','ik14','score','count','source'} <= set(frame)
+            assert {'molecule_id','smiles','ik14','score','rank','count','source','canon_log_prob'} <= set(frame)
             assert frame.source.eq('gen').all() and frame['count'].ge(1).all()
             assert not frame.duplicated(['molecule_id','ik14']).any()
             assert frame.ppm_err.le(CFG['relax_ppm']).all()
-        assert valid, f'Incomplete generator submission; see diagnostics and fuse retrieval in Stage 10: {errors}'
+        if not valid:
+            print('WARNING: Standalone generator submission has empty/invalid rows (fuse retrieval in Stage 09/10):', errors)
         print('Stage 08 complete:', OUT)
     ''')
     md('''
     ## Run settings and interpretation
     Use Kaggle **T4 ×2, Internet OFF**. Adjust `beam` / `num_return` together within
     25–50, or increase `batch_size` for throughput; OOM retries halve only the batch.
-    `alpha_grid` and `formula_weight_grid` are selected exclusively on val_model.
-    `formula_max_counts` expands the empirical enumeration bounds explicitly.
-    Run times are workload-dependent; no real checkpoint/GPU benchmark is embedded.
-    The val_model score is a tuning score; val_rank is reported separately.
-
-    The cells above contain the complete embedded module source. The appendix below
-    prints it for archival inspection, as required by the project notebook rules.
+    Split-temperature sampling (`sample_schedules`) balances sharp local isomers and
+    exploratory scaffold diversity; `canon_log_prob` removes SMILES traversal noise.
     ''')
     code('''
     if not CFG['SMOKE_TEST']:

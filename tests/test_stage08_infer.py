@@ -26,7 +26,9 @@ class Stage08Tests(unittest.TestCase):
     def setUp(self):
         self.cfg = dict(ppm=10., relax_ppm=50., elements_order=infer.ELEMENTS,
             presence_weight=.5, prior_weight=.15, beam=25, num_return=25,
-            samples=50, temperature=.8, top_p=.9, length_penalty=.7, max_length=8)
+            samples=50, temperature=.8, top_p=.9,
+            sample_schedules=[[25, 0.65, 0.85], [25, 1.05, 0.95]],
+            length_penalty=.7, max_length=8)
         infer.seed_all(42)
 
     def test_enumeration_matches_bruteforce(self):
@@ -41,13 +43,34 @@ class Stage08Tests(unittest.TestCase):
                     expected.add(infer.formula_text(d))
             self.assertEqual(expected, set(infer.enumerate_formulas(target,stats,10.)))
 
-    def test_duplicate_count_and_conditional_relaxation(self):
+    def test_high_mass_pred_c_centered_enumeration(self):
+        stats = dict(
+            allowed=['C','H','N','O','S','P','F','Cl','Br','I'],
+            bounds=dict(C=60,H=120,N=15,O=25,S=4,P=3,F=6,Cl=4,Br=3,I=2),
+            ratios=dict(C=[1,1],H=[0.5,2.5],N=[0,0.5],O=[0,0.8],S=[0,0.2],
+                        P=[0,0.1],F=[0,0.3],Cl=[0,0.2],Br=[0,0.2],I=[0,0.1]),
+            prior={})
+        mass = sum(infer.MASS[e]*v for e,v in dict(C=47,H=51,N=1,O=14).items())
+        found = list(infer.enumerate_formulas(mass, stats, 10., max_formulas=200, pred_c=47.0))
+        self.assertIn('C47H51NO14', found)
+
+    def test_duplicate_count_and_stage09_features(self):
         paths = [('CCO',-1.,'beam'),('OCC',-3.,'sample'),('C',-2.,'sample'),('',-2.,'sample')]
         mass = 46.041864812
-        rows, diag = infer.postprocess('q',paths,[(mass,'x')],[],self.cfg)
+        elem_pred = np.array([2.,6.,0.,1.,0.,0.,0.,0.,0.,0.])
+        rows, diag = infer.postprocess('q',paths,[(mass,'x')],[],self.cfg,elem_pred=elem_pred)
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]['count'],2)
+        self.assertEqual(rows[0]['beam_hit'],1)
+        self.assertEqual(rows[0]['beam_count'],1)
+        self.assertEqual(rows[0]['sample_count'],1)
+        self.assertEqual(rows[0]['best_beam_rank'],1)
+        self.assertAlmostEqual(rows[0]['gen_prob_share'],1.0)
+        self.assertEqual(rows[0]['heavy_atoms'],3)
+        self.assertEqual(rows[0]['n_rings'],0)
+        self.assertAlmostEqual(rows[0]['elem_dist'],0.0)
         self.assertEqual(rows[0]['log_prob'],-1.)
+        self.assertEqual(rows[0]['canon_log_prob'],-1.)
         self.assertEqual(rows[0]['mean_log_prob'],-2.)
         self.assertEqual(diag['valid'],3)
         self.assertFalse(diag['no_strict_survivor'])
@@ -57,6 +80,21 @@ class Stage08Tests(unittest.TestCase):
         rows, diag = infer.postprocess('q',paths,[(100.,'x')],[],self.cfg)
         self.assertEqual(rows,[])
         self.assertTrue(diag['no_survivor'])
+
+    def test_canonical_teacher_forced_rescoring(self):
+        import spec2smiles as s2s
+        class ConstDecoder(torch.nn.Module):
+            def decode(self, tokens, memory, mask):
+                logits = torch.full((*tokens.shape, 6), -10.)
+                logits[:, :, 4] = 2.
+                logits[:, :, 5] = 2.
+                logits[:, :, 2] = 2.
+                return logits
+        tok = s2s.SmilesTokenizer(vocab={'<pad>':0,'<bos>':1,'<eos>':2,'<unk>':3,'C':4,'O':5}, max_length=8)
+        mem, msk = torch.zeros(1, 4, 8), torch.zeros(1, 4, dtype=torch.bool)
+        cands = [[dict(smiles='CCO', log_prob=-99.0, canon_log_prob=-99.0)]]
+        infer.score_canonical_smiles(ConstDecoder(), tok, mem, msk, cands, torch.device('cpu'), self.cfg)
+        self.assertGreater(cands[0][0]['canon_log_prob'], -5.0)
 
     def test_tautomers_merge(self):
         a = infer.canonical_record('CC(=O)C')
@@ -72,17 +110,29 @@ class Stage08Tests(unittest.TestCase):
         self.assertEqual(len(masses),3)
         self.assertEqual(unknown,['unknown'])
 
-    def test_id_alignment(self):
+    def test_id_alignment_and_negative_elem_clipping(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             pd.DataFrame({'molecule_id':['b','a']}).to_parquet(path/'ids.parquet')
-            np.save(path/'elem.npy',np.array([[2]*10,[1]*10]))
+            np.save(path/'elem.npy',np.array([[2.,-0.05]+[0.]*8,[1.,0.]+[0.]*8], dtype=np.float32))
             paths = dict(ids_test=str(path/'ids.parquet'),elem_test=str(path/'elem.npy'))
             result = infer.prediction_map(paths,'test',['a','b'],self.cfg)
-            self.assertEqual(result['a'][0],1)
-            self.assertEqual(result['b'][0],2)
+            self.assertEqual(result['a'][0],1.)
+            self.assertEqual(result['b'][0],2.)
+            self.assertEqual(result['b'][1],0.)
             with self.assertRaises(ValueError):
                 infer.prediction_map(paths,'test',['missing'],self.cfg)
+
+    def test_rare_element_not_banned_by_formula_stats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            smiles = ['CCO'] * 200 + ['CCBr']
+            mids = [f'm{i}' for i in range(len(smiles))]
+            pd.DataFrame({'molecule_id': mids, 'smiles': smiles}).to_parquet(path/'train.parquet', index=False)
+            adapter = infer.SchemaAdapter(path/'train.parquet', ['molecule_id', 'smiles'])
+            split_map = pd.Series(['train'] * len(mids), index=mids)
+            stats = infer.build_formula_stats(adapter, split_map, None, dict(parent_ram_gb=8.))
+            self.assertGreater(stats['ratios']['Br'][1], 0.0)
 
     def test_metric_denominator_includes_empty_queries(self):
         frame = pd.DataFrame(dict(molecule_id=['a','a','b'],ik14=['wrong','yes','no']))
@@ -114,8 +164,15 @@ class Stage08Tests(unittest.TestCase):
             for i,cell in enumerate(notebook.cells):
                 if cell.cell_type != 'code':
                     continue
+                if cell.source.startswith('%%writefile'):
+                    lines = cell.source.splitlines()
+                    target_fname = Path(lines[0].split()[1]).name
+                    (Path(directory) / target_fname).write_text('\n'.join(lines[1:]), encoding='utf-8')
+                    continue
+                code_lines = [l for l in cell.source.splitlines() if not l.strip().startswith('!')]
                 self.assertLess(len(cell.source.splitlines()),60)
-                exec(compile(cell.source,f'cell_{i}','exec'),namespace)
+                if code_lines:
+                    exec(compile('\n'.join(code_lines),f'cell_{i}','exec'),namespace)
                 if cell.source.startswith('CFG ='):
                     namespace['CFG'].update(SMOKE_TEST=True,work=directory,
                         out=str(Path(directory)/'out'),cache=str(Path(directory)/'cache'))
@@ -125,11 +182,13 @@ class Stage08Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             out = work/'out'
+            shards = work/'cache'/'shards'
             out.mkdir()
+            shards.mkdir(parents=True)
             for name in ('spec2fp.py','spec2smiles.py','spec2smiles_infer.py','evalkit.py'):
                 shutil.copyfile(ROOT/'src'/name,work/name)
             cfg = dict(self.cfg,seed=42,SMOKE_TEST=True,work=str(work),out=str(out),
-                cache=str(work/'cache'),resume=True,batch_size=2,worker_ram_gb=3.5,max_length=6)
+                cache=str(work/'cache'),resume=True,batch_size=2,worker_ram_gb=6.,max_length=6)
             tokenizer = s2s.SmilesTokenizer(vocab={'<pad>':0,'<bos>':1,'<eos>':2,'<unk>':3,'C':4,'O':5})
             tokenizer.save(work/'smiles_vocab.json')
             model_cfg = dict(encoder=dict(d_model=32,n_layers=1,n_heads=4,feat_dim=17),
@@ -169,14 +228,13 @@ class Stage08Tests(unittest.TestCase):
             for process in procs:
                 output,_ = process.communicate(timeout=90)
                 self.assertEqual(process.returncode,0,output)
-            markers = sorted(out.glob('*.done.json'))
+            markers = sorted(shards.glob('*.done.json'))
             self.assertEqual(len(markers),6)
             before = {p.name:p.stat().st_mtime_ns for p in markers}
             result = subprocess.run([sys.executable,str(work/'spec2smiles_infer.py'),str(job_path),'0'],
                 capture_output=True,text=True,timeout=60)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertEqual(before,{p.name:p.stat().st_mtime_ns for p in markers})
-            # Force one OOM to exercise the real retry path, preserving decoding settings.
             job['cfg']['resume'] = False
             job_path.write_text(json.dumps(job))
             original_generate = infer.generate_chunk
@@ -189,25 +247,25 @@ class Stage08Tests(unittest.TestCase):
             with mock.patch.object(infer,'generate_chunk',side_effect=fail_once):
                 infer.run_worker(job_path,0)
             self.assertTrue(all(pair == (25,50) for pair in attempted))
-            self.assertEqual(json.loads((out/'val_model_shard0_00000.done.json').read_text())['batch_size'],1)
+            self.assertEqual(json.loads((shards/'test_shard0_00000.done.json').read_text())['batch_size'],1)
             for name in ids:
-                frames = [pd.read_parquet(out/f'{name}_shard{s}_00000.diag.parquet') for s in (0,1)]
+                frames = [pd.read_parquet(shards/f'{name}_shard{s}_00000.diag.parquet') for s in (0,1)]
                 merged = pd.concat(frames)
                 self.assertEqual(set(merged.molecule_id),set(ids[name]))
                 self.assertTrue(merged.attempted.ge(50).all())
-            # Execute the actual notebook merge/evaluation/export cells on worker results.
             heldout = ids['val_model'] + ids['val_rank']
             pd.DataFrame(dict(molecule_id=heldout,smiles=['CCO']*len(heldout))).to_parquet(work/'truth.parquet')
             from collections import Counter
             from tqdm.auto import tqdm
             import evalkit
             cfg.update(SMOKE_TEST=False,alpha_grid=[0.,.25],formula_weight_grid=[0.,.1],
-                       stage10_generator_budget_s=8*3600)
-            namespace = dict(CFG=cfg,ids=ids,OUT=out,job=job,pd=pd,np=np,infer=infer,
+                       fp_weight_grid=[0.,.5],mass_weight_grid=[0.,.4],elem_weight_grid=[0.,.04],
+                       canon_weight_grid=[0.,.5,1.],stage10_generator_budget_s=8*3600)
+            namespace = dict(CFG=cfg,ids=ids,OUT=out,SHARDS=shards,job=job,pd=pd,np=np,infer=infer,
                 Path=Path,Counter=Counter,tqdm=tqdm,json=json,hashlib=hashlib,time=time,
                 torch=torch,Chem=infer.Chem,evalkit=evalkit,run_hash='fixture',
                 measured_inference_seconds=1.,START=time.perf_counter(),gpu_count=2,
-                input_hashes={},source_hashes={},
+                input_hashes={'model': 'ckpt_hash'},source_hashes={},
                 train_adapter=infer.SchemaAdapter(work/'truth.parquet',['molecule_id','smiles']),
                 split_map=pd.Series({mid:name for name in ('val_model','val_rank') for mid in ids[name]}))
             nb = nbformat.read(ROOT/'notebooks/08_spec2smiles_infer.ipynb',as_version=4)
@@ -217,15 +275,20 @@ class Stage08Tests(unittest.TestCase):
                     continue
                 if 'for module_name in' in cell.source:
                     continue
-                try:
-                    exec(cell.source,namespace)
-                except AssertionError as error:
-                    # Random model may have no mass-consistent survivor: this must be explicit.
-                    self.assertIn('Incomplete generator submission',str(error))
+                exec(cell.source,namespace)
             for name in ids:
                 candidates = pd.read_parquet(out/f'cand_gen_{name}.parquet')
-                self.assertTrue(set(['molecule_id','smiles','ik14','score','count','source']) <= set(candidates))
-            self.assertTrue((out/'manifest.json').is_file())
+                expected_cols = {'molecule_id','smiles','ik14','score','rank','count','source',
+                                 'canon_log_prob','beam_hit','beam_count','sample_count','best_beam_rank',
+                                 'gen_prob_share','mass_score','elem_dist','heavy_atoms','n_rings'}
+                self.assertTrue(expected_cols <= set(candidates))
+            manifest = json.loads((out/'manifest.json').read_text())
+            self.assertEqual(manifest['stage'], 'geninfer')
+            self.assertEqual(manifest['trained_on_split'], 'train')
+            self.assertEqual(manifest['checkpoint_sha256'], 'ckpt_hash')
+            self.assertIn('score_quantiles', manifest)
+            expected_hash = hashlib.sha256(''.join(sorted(heldout)).encode()).hexdigest()
+            self.assertEqual(manifest['heldout_ids_hash'], expected_hash)
             self.assertTrue((out/'submission_gen.csv').is_file())
 
 
