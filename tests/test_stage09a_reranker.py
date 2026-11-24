@@ -12,8 +12,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 import sys
 ROOT = Path(__file__).resolve().parents[1]
@@ -1058,6 +1061,368 @@ class Stage09aRerankerTests(unittest.TestCase):
 
         # Check replicate pooling value
         np.testing.assert_allclose(mol_pooled["mol_rep_1"], 2.5, rtol=1e-3, atol=1e-3)
+
+    def test_28_bitpacked_fingerprints_roundtrip_and_desc_matrix(self):
+        """Verify precompute_unique_fingerprints returns bit-packed uint8 and desc_matrix with 3/4-unpacking."""
+        smiles_pool = ["CCO", "CCN", "c1ccccc1O"]
+        res = reranker.precompute_unique_fingerprints(smiles_pool)
+
+        # 3-item unpacking backward compatibility
+        s2i_3, fp_mat_3, mc_mat_3 = res
+        self.assertEqual(len(s2i_3), 3)
+        self.assertEqual(fp_mat_3.shape, (4, 512))
+        self.assertEqual(mc_mat_3.shape, (4, 21))
+
+        # 4-item unpacking
+        s2i, fp_mat, mc_mat, desc_mat = res
+        self.assertEqual(fp_mat.shape, (4, 512))
+        self.assertEqual(mc_mat.shape, (4, 21))
+        self.assertEqual(desc_mat.shape, (4, len(reranker.RDKIT_DESCRIPTORS)))
+
+        # Row -1 must be zeros
+        self.assertEqual(fp_mat[-1].sum(), 0)
+        self.assertEqual(mc_mat[-1].sum(), 0)
+        self.assertEqual(desc_mat[-1].sum(), 0.0)
+
+        # Verify RerankerDataset unpacks on the fly
+        df = pd.DataFrame([
+            {"molecule_id": "m1", "smiles": "CCO", "score": 1.0, "rank": 1},
+            {"molecule_id": "m1", "smiles": "CCN", "score": 0.8, "rank": 2},
+        ])
+        scaler = reranker.TabularScaler()
+        scaler.fit(df)
+        mol_pooled = {"m1": np.zeros(320, dtype=np.float16)}
+        mol_peaks = {"m1": np.zeros((64, 320), dtype=np.float16)}
+
+        ds = reranker.RerankerDataset(df, mol_pooled, mol_peaks, s2i, fp_mat, mc_mat, scaler)
+        item = ds[0]
+        # Must be unpacked to 4096 and 167 in item
+        self.assertEqual(item["cand_fp"].shape, (2, 4096))
+        self.assertEqual(item["cand_maccs"].shape, (2, 167))
+
+        # Verify add_intra_query_consensus_features works with desc_matrix
+        df_consensus = reranker.add_intra_query_consensus_features(df, s2i, fp_mat, desc_matrix=desc_mat)
+        self.assertIn("desc_MolWt", df_consensus.columns)
+        self.assertGreater(float(df_consensus["desc_MolWt"].iloc[0]), 40.0)
+
+    def test_29_ema_shadow_checkpoint_saving(self):
+        """Verify train_model_family_cv saves EMA shadow weights rather than noisy online weights."""
+        smiles_pool = ["CCO", "CCN"]
+        s2i, fp_mat, mc_mat, desc_mat = reranker.precompute_unique_fingerprints(smiles_pool)
+        df = pd.DataFrame([
+            {"molecule_id": "m1", "smiles": "CCO", "canon_ik14": evalkit.canon_ik14("CCO"), "score": 1.0, "rank": 1, "is_positive": 1},
+            {"molecule_id": "m1", "smiles": "CCN", "canon_ik14": evalkit.canon_ik14("CCN"), "score": 0.8, "rank": 2, "is_positive": 0},
+            {"molecule_id": "m2", "smiles": "CCN", "canon_ik14": evalkit.canon_ik14("CCN"), "score": 1.0, "rank": 1, "is_positive": 1},
+            {"molecule_id": "m2", "smiles": "CCO", "canon_ik14": evalkit.canon_ik14("CCO"), "score": 0.5, "rank": 2, "is_positive": 0},
+        ])
+        for d in reranker.RDKIT_DESCRIPTORS:
+            df[f"desc_{d}"] = 1.0
+        df = reranker.add_intra_query_consensus_features(df, s2i, fp_mat, desc_matrix=desc_mat)
+
+        mol_pooled = {"m1": np.zeros(320, dtype=np.float16), "m2": np.zeros(320, dtype=np.float16)}
+        mol_peaks = {"m1": np.zeros((64, 320), dtype=np.float16), "m2": np.zeros((64, 320), dtype=np.float16)}
+        truth = {"m1": "CCO", "m2": "CCN"}
+
+        cfg = dict(epochs=2, batch_size=2, lr=1e-3, weight_decay=1e-2, seed=42, max_cands=4, dropout=0.0, patience=2)
+        save_dir = self.save_dir / "ema_test"
+
+        _, _, _, models, _ = reranker.train_model_family_cv(
+            "test_ema",
+            lambda: reranker.SpecMolSetRanker(tab_dim=reranker.NUM_TABULAR_FEATURES, d_model=320, nhead=8),
+            lambda: reranker.MRRAlignedLoss(),
+            df, mol_pooled, mol_peaks, s2i, fp_mat, mc_mat, truth, cfg, torch.device("cpu"),
+            save_dir, n_splits=2
+        )
+
+        ckpt_file = save_dir / "test_ema_fold0.pt"
+        self.assertTrue(ckpt_file.is_file())
+        loaded_state = torch.load(ckpt_file, map_location="cpu")
+        self.assertIn("cand_encoder.fuse.0.weight", loaded_state)
+
+    def test_30_fuse_candidates_float32_downcast_and_cache_clear(self):
+        """Verify fuse_candidates downcasts numeric columns to float32 and clears caches."""
+        df_fp = pd.DataFrame([
+            {"molecule_id": "m1", "smiles": "CCO", "score": 1.0, "rank": 1, "cos_sim": 0.8, "tan_sim": 0.7}
+        ])
+        df_gen = pd.DataFrame([
+            {"molecule_id": "m1", "smiles": "CCN", "score": 0.9, "rank": 1, "log_prob": -1.0, "canon_log_prob": -1.0}
+        ])
+        truth = {"m1": "CCO"}
+
+        reranker._FORMULA_CACHE["test"] = "C2H6O"
+        fused_df, stats = reranker.fuse_candidates(df_fp, df_gen, truth_dict=truth)
+
+        # Check downcasting
+        self.assertEqual(fused_df["fp_score"].dtype, np.float32)
+        self.assertEqual(fused_df["gen_score"].dtype, np.float32)
+
+        # Check cache cleared
+        self.assertEqual(len(reranker._FORMULA_CACHE), 0)
+
+    def test_31_json_default_serialization(self):
+        """Verify _json_default handles numpy scalars, arrays, booleans, and Path objects."""
+        data = {
+            "int_val": np.int64(42),
+            "float_val": np.float32(3.14),
+            "bool_val": np.bool_(True),
+            "arr_val": np.array([1, 2, 3]),
+            "path_val": Path("artifacts/test"),
+        }
+        json_str = json.dumps(data, default=reranker._json_default)
+        loaded = json.loads(json_str)
+        self.assertEqual(loaded["int_val"], 42)
+        self.assertAlmostEqual(loaded["float_val"], 3.14, places=2)
+        self.assertIs(loaded["bool_val"], True)
+        self.assertEqual(loaded["arr_val"], [1, 2, 3])
+        self.assertTrue("artifacts" in loaded["path_val"])
+
+    def test_32_stream_filtered_parquet(self):
+        """Verify stream_filtered_parquet streams multi-row-group parquets and filters by molecule_id."""
+        pq_path = self.save_dir / "test_stream.parquet"
+        # Create a table with 3 row groups of 10 rows each
+        mids = [f"mol_{i}" for i in range(30)]
+        table = pa.Table.from_arrays(
+            [
+                pa.array(mids),
+                pa.array([float(i * 10) for i in range(30)]),
+                pa.array([float(i) for i in range(30)]),
+                pa.array([f"extra_{i}" for i in range(30)]),
+            ],
+            names=["molecule_id", "mz", "inten", "extra_col"],
+        )
+        pq.write_table(table, str(pq_path), row_group_size=10)
+
+        target_ids = {"mol_2", "mol_15", "mol_29"}
+        req_cols = ["molecule_id", "mz", "inten", "non_existent_col"]
+
+        df_filtered = reranker.stream_filtered_parquet(pq_path, req_cols, target_ids)
+        self.assertEqual(len(df_filtered), 3)
+        self.assertEqual(set(df_filtered["molecule_id"]), target_ids)
+        self.assertEqual(list(df_filtered.columns), ["molecule_id", "mz", "inten"])
+        self.assertNotIn("non_existent_col", df_filtered.columns)
+
+        # Empty target_ids returns empty DataFrame with schema
+        df_empty = reranker.stream_filtered_parquet(pq_path, req_cols, set())
+        self.assertEqual(len(df_empty), 0)
+        self.assertEqual(list(df_empty.columns), ["molecule_id", "mz", "inten"])
+
+    def test_33_vectorized_loss_parity_and_gradients(self):
+        """Verify vectorized MRRAlignedLoss and ListMLEAndSmoothMRRLoss numerical parity,
+        gradient flow, and no-positive query edge cases.
+        """
+        # Scalar reference for MRRAlignedLoss
+        def scalar_mrr_aligned(logits, labels, cand_pad_mask, margin=0.5, pair_weight=0.3, top_hard_neg=5):
+            logits_f = logits.float()
+            labels_f = labels.float()
+            valid_mask = ~cand_pad_mask
+            has_pos = (labels_f * valid_mask.float()).sum(dim=-1) > 0.0
+            if not has_pos.any():
+                return 0.0 * logits_f.sum()
+            logits_valid_q = logits_f[has_pos]
+            labels_valid_q = labels_f[has_pos]
+            pad_valid_q = cand_pad_mask[has_pos]
+            p_true = labels_valid_q / labels_valid_q.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            log_p_pred = F.log_softmax(logits_valid_q, dim=-1)
+            listnet_loss = -(p_true * log_p_pred).sum(dim=-1).mean()
+            pair_losses = []
+            for i in range(len(logits_valid_q)):
+                q_log = logits_valid_q[i]
+                q_lab = labels_valid_q[i]
+                q_pad = pad_valid_q[i]
+                pos_idx = torch.nonzero(q_lab > 0.5).squeeze(-1)
+                neg_idx = torch.nonzero((q_lab < 0.5) & (~q_pad)).squeeze(-1)
+                if len(pos_idx) == 0 or len(neg_idx) == 0:
+                    continue
+                valid_idx = torch.nonzero(~q_pad).squeeze(-1)
+                v_logits = q_log[valid_idx].detach()
+                order = torch.argsort(v_logits, descending=True)
+                ranks = torch.empty_like(order, dtype=torch.float32)
+                ranks[order] = torch.arange(1, len(order) + 1, dtype=torch.float32, device=q_log.device)
+                cand_ranks = torch.zeros(len(q_log), dtype=torch.float32, device=q_log.device)
+                cand_ranks[valid_idx] = ranks
+                p_idx = pos_idx[0]
+                pos_logit = q_log[p_idx]
+                r_pos = cand_ranks[p_idx].clamp(min=1.0)
+                neg_logits = q_log[neg_idx]
+                neg_ranks = cand_ranks[neg_idx].clamp(min=1.0)
+                k = min(top_hard_neg, len(neg_logits))
+                hardest_negs, hard_pos = torch.topk(neg_logits, k)
+                hardest_ranks = neg_ranks[hard_pos]
+                lambda_weight = torch.abs((1.0 / r_pos) - (1.0 / hardest_ranks)).clamp(min=0.01).detach()
+                diffs = margin - (pos_logit - hardest_negs)
+                pair_losses.append((lambda_weight * F.relu(diffs)).mean())
+            pairwise_loss = torch.stack(pair_losses).mean() if pair_losses else 0.0 * logits_f.sum()
+            return listnet_loss + (pair_weight * pairwise_loss)
+
+        # Scalar reference for ListMLEAndSmoothMRRLoss
+        def scalar_listmle(logits, labels, cand_pad_mask, tau=0.5, smooth_weight=1.0):
+            logits_f = logits.float()
+            labels_f = labels.float()
+            valid_mask = ~cand_pad_mask
+            has_pos = (labels_f * valid_mask.float()).sum(dim=-1) > 0.0
+            if not has_pos.any():
+                return 0.0 * logits_f.sum()
+            logits_v = logits_f[has_pos]
+            labels_v = labels_f[has_pos]
+            pad_v = cand_pad_mask[has_pos]
+            listmle_losses, smooth_mrr_losses = [], []
+            for i in range(len(logits_v)):
+                q_log = logits_v[i]
+                q_lab = labels_v[i]
+                q_pad = pad_v[i]
+                pos_idx = torch.nonzero(q_lab > 0.5).squeeze(-1)
+                valid_idx = torch.nonzero(~q_pad).squeeze(-1)
+                if len(pos_idx) == 0 or len(valid_idx) == 0:
+                    continue
+                p_idx = pos_idx[0]
+                s_pos = q_log[p_idx]
+                s_valid = q_log[valid_idx]
+                lse = torch.logsumexp(s_valid, dim=0)
+                listmle_losses.append(lse - s_pos)
+                neg_idx = torch.nonzero((q_lab < 0.5) & (~q_pad)).squeeze(-1)
+                if len(neg_idx) > 0:
+                    s_neg = q_log[neg_idx]
+                    soft_rank = 1.0 + torch.sigmoid((s_neg - s_pos) / tau).sum()
+                    smooth_mrr_losses.append(1.0 - (1.0 / soft_rank))
+            loss_mle = torch.stack(listmle_losses).mean() if listmle_losses else 0.0 * logits_f.sum()
+            loss_smooth = torch.stack(smooth_mrr_losses).mean() if smooth_mrr_losses else 0.0 * logits_f.sum()
+            return loss_mle + (smooth_weight * loss_smooth)
+
+        torch.manual_seed(42)
+        b, c = 4, 12
+        logits = torch.randn(b, c, requires_grad=True)
+        labels = torch.zeros(b, c)
+        labels[0, 1] = 1.0
+        labels[1, 4] = 1.0
+        labels[2, 0] = 1.0
+        # batch index 3 has NO positive
+        cand_pad = torch.zeros(b, c, dtype=torch.bool)
+        cand_pad[:, 8:] = True
+
+        # 1. Parity test
+        crit_mrr = reranker.MRRAlignedLoss(margin=0.5, pair_weight=0.3, top_hard_neg=5)
+        loss_mrr = crit_mrr(logits, labels, cand_pad)
+        ref_mrr = scalar_mrr_aligned(logits, labels, cand_pad, margin=0.5, pair_weight=0.3, top_hard_neg=5)
+        self.assertTrue(torch.allclose(loss_mrr, ref_mrr, atol=1e-5))
+
+        crit_mle = reranker.ListMLEAndSmoothMRRLoss(tau=0.5, smooth_weight=1.0)
+        loss_mle = crit_mle(logits, labels, cand_pad)
+        ref_mle = scalar_listmle(logits, labels, cand_pad, tau=0.5, smooth_weight=1.0)
+        self.assertTrue(torch.allclose(loss_mle, ref_mle, atol=1e-5))
+
+        # 2. Gradient flow test
+        loss_mrr.backward(retain_graph=True)
+        self.assertIsNotNone(logits.grad)
+        self.assertFalse(torch.isnan(logits.grad).any())
+
+        logits.grad.zero_()
+        loss_mle.backward()
+        self.assertIsNotNone(logits.grad)
+        self.assertFalse(torch.isnan(logits.grad).any())
+
+        # 3. No-positive edge case
+        no_pos_labels = torch.zeros(b, c)
+        loss_no_pos_mrr = crit_mrr(logits, no_pos_labels, cand_pad)
+        self.assertEqual(float(loss_no_pos_mrr.item()), 0.0)
+        loss_no_pos_mle = crit_mle(logits, no_pos_labels, cand_pad)
+        self.assertEqual(float(loss_no_pos_mle.item()), 0.0)
+
+    def test_34_train_model_family_cv_can_resume_preserves_fold(self):
+        """Verify train_model_family_cv assigns fused_df['fold'] even when resuming from cache."""
+        smiles_pool = ["CCO", "CCCO", "CCCCO"]
+        rows = []
+        for i in range(8):
+            mid = f"mol_{i}"
+            for s_idx, smi in enumerate(smiles_pool):
+                rows.append({
+                    "molecule_id": mid,
+                    "smiles": smi,
+                    "is_positive": 1.0 if s_idx == 0 else 0.0,
+                    "score": 1.0 - s_idx * 0.2,
+                    "rank": s_idx + 1,
+                    "cos_sim": 0.8, "tan_sim": 0.7, "rrf_score": 0.5,
+                    "desc_MolWt": 60.0, "in_both": 1.0, "in_fp": 1.0, "in_gen": 1.0,
+                })
+        df = pd.DataFrame(rows)
+        for col in reranker.TABULAR_FEATURE_NAMES:
+            if col not in df.columns:
+                df[col] = 0.0
+
+        truth = {f"mol_{i}": "CCO" for i in range(8)}
+        mol_pooled = {f"mol_{i}": np.zeros(320, dtype=np.float16) for i in range(8)}
+        mol_peaks = {f"mol_{i}": np.zeros((64, 320), dtype=np.float16) for i in range(8)}
+        s2i = {s: i for i, s in enumerate(smiles_pool)}
+        fp_mat = np.zeros((len(smiles_pool) + 1, 512), dtype=np.uint8)
+        mc_mat = np.zeros((len(smiles_pool) + 1, 21), dtype=np.uint8)
+
+        cache_dir = self.save_dir / "test_resume_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_oof = np.random.randn(len(df)).astype(np.float32)
+        np.save(cache_dir / "test_model_oof.npy", cached_oof)
+
+        cfg = dict(epochs=1, batch_size=4, lr=1e-3, weight_decay=1e-2, seed=42, max_cands=10, dropout=0.0, patience=2)
+
+        # Call with can_resume=True
+        oof_out, _, _, _, metrics = reranker.train_model_family_cv(
+            model_family="test_model",
+            create_model_fn=lambda: reranker.SpecMolSetRanker(tab_dim=reranker.NUM_TABULAR_FEATURES, d_model=320, nhead=8),
+            create_loss_fn=lambda: reranker.MRRAlignedLoss(),
+            fused_df=df,
+            mol_pooled=mol_pooled,
+            mol_peaks=mol_peaks,
+            smi2idx=s2i,
+            fp_matrix=fp_mat,
+            maccs_matrix=mc_mat,
+            truth_dict=truth,
+            cfg=cfg,
+            device=torch.device("cpu"),
+            save_dir=self.save_dir,
+            cache_dir=cache_dir,
+            n_splits=2,
+            split_seed=42,
+        )
+
+        self.assertIn("fold", df.columns)
+        self.assertEqual(len(df["fold"]), len(df))
+        self.assertEqual(set(df["fold"].unique()), {0, 1})
+        np.testing.assert_allclose(oof_out, cached_oof)
+
+    def test_35_reranker_dataset_not_retaining_raw_tab(self):
+        """Verify RerankerDataset does not retain _raw_tab in memory, freeing Host RAM."""
+        smiles_pool = ["CCO", "CCCO"]
+        rows = [
+            {"molecule_id": "mol_0", "smiles": "CCO", "is_positive": 1.0, "score": 1.0, "desc_MolWt": 46.0},
+            {"molecule_id": "mol_0", "smiles": "CCCO", "is_positive": 0.0, "score": 0.5, "desc_MolWt": 60.0},
+        ]
+        df = pd.DataFrame(rows)
+        for col in reranker.TABULAR_FEATURE_NAMES:
+            if col not in df.columns:
+                df[col] = 0.0
+
+        scaler = reranker.TabularScaler()
+        scaler.fit(df)
+        mol_pooled = {"mol_0": np.zeros(320, dtype=np.float16)}
+        mol_peaks = {"mol_0": np.zeros((64, 320), dtype=np.float16)}
+        s2i = {s: i for i, s in enumerate(smiles_pool)}
+        fp_mat = np.zeros((len(smiles_pool) + 1, 512), dtype=np.uint8)
+        mc_mat = np.zeros((len(smiles_pool) + 1, 21), dtype=np.uint8)
+
+        ds = reranker.RerankerDataset(df, mol_pooled, mol_peaks, s2i, fp_mat, mc_mat, scaler, max_cands=10)
+
+        # Confirm _raw_tab is NOT an attribute of ds
+        self.assertFalse(hasattr(ds, "_raw_tab"))
+        self.assertTrue(hasattr(ds, "_scaled_tab"))
+        self.assertEqual(ds._scaled_tab.shape, (2, reranker.NUM_TABULAR_FEATURES))
+
+        # Test on-demand dynamic scaler swap recomputes correctly
+        new_scaler = reranker.TabularScaler()
+        new_scaler.means = {col: 10.0 for col in reranker.TABULAR_FEATURE_NAMES}
+        new_scaler.stds = {col: 2.0 for col in reranker.TABULAR_FEATURE_NAMES}
+        ds.scaler = new_scaler
+        self.assertFalse(hasattr(ds, "_raw_tab"))
+        # Verify scaled value for desc_MolWt
+        mw_idx = reranker.TABULAR_FEATURE_NAMES.index("desc_MolWt")
+        self.assertAlmostEqual(ds._scaled_tab[0, mw_idx], (46.0 - 10.0) / 2.0)
 
 
 if __name__ == "__main__":

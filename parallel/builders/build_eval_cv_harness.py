@@ -125,9 +125,9 @@ def build_notebook():
     # Cell 6: Load Evaluation Slices & Verify Leak-Free Invariant
     print("=== Constructing Evaluation Slices with Molecule-Level Grouping ===")
     if not CFG["SMOKE_TEST"] and ASSETS["train"] and (ASSETS["folds"] or ASSETS["splits"]):
-        train_df = pd.read_parquet(ASSETS["train"])
         fold_p = ASSETS["folds"] or ASSETS["splits"]
         folds_df = pd.read_parquet(fold_p) if fold_p.endswith(".parquet") else pd.read_csv(fold_p)
+        train_df = harness.load_fold0_train_streamed(ASSETS["train"], folds_df)
         panel_df = pd.read_parquet(ASSETS["panel"]) if ASSETS["panel"] else None
         slices = harness.load_evaluation_slices(train_df, folds_df, panel_df, max_queries=CFG["MAX_QUERIES"])
         del train_df; gc.collect()
@@ -177,8 +177,8 @@ def build_notebook():
     if not CFG["SMOKE_TEST"] and ASSETS["v2_pool"]:
         v2_meta = pd.read_parquet(ASSETS["v2_pool"])
         v2_pool = harness.build_candidate_pool(v2_meta)
-        supp_dfs = [pd.read_parquet(ASSETS[k]) for k in ["nat_prod", "coconut", "ext_mass", "delta_pc", "growth_pc"] if ASSETS.get(k)]
-        superpool = harness.assemble_casmi_superpool(v2_meta, supp_dfs, queries_df=f0_all)
+        supp_paths = [ASSETS[k] for k in ["nat_prod", "coconut", "ext_mass", "delta_pc", "growth_pc"] if ASSETS.get(k)]
+        superpool = harness.assemble_casmi_superpool(v2_meta, supp_paths, queries_df=f0_all)
     else:
         mock_p = pd.DataFrame({
             "mass": [46.0418, 60.0211, 45.0578, 94.0418, 58.0418, 79.0418],
@@ -205,8 +205,8 @@ def build_notebook():
     del v2_pool, f0_all
     if "v2_meta" in locals():
         del v2_meta
-    if "supp_dfs" in locals():
-        del supp_dfs
+    if "supp_paths" in locals():
+        del supp_paths
     gc.collect()
     ''')
 
@@ -214,7 +214,8 @@ def build_notebook():
     code('''
     # Cell 9: Real Batched GPU Scoring across All Channels
     print("=== Running Real Batched GPU Scoring across All Channels ===")
-    pop_maps = harness.load_popularity_prior_maps(ASSETS.get("popularity"))
+    allowed_keys = set(superpool.ik14s)
+    pop_maps = harness.load_popularity_prior_maps(ASSETS.get("popularity"), allowed_keys=allowed_keys)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Scoring device: {device} | Queries: {len(f0_timstof)}")
 

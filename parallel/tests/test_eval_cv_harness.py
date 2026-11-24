@@ -1081,6 +1081,223 @@ class TestEvalCVHarness(unittest.TestCase):
         keto_key = harness.canon_ik14("CC(=O)CC(=O)C")
         self.assertEqual(f0_timstof.iloc[0]["true_ik14"], keto_key)
 
+    def test_load_fold0_train_streamed_multi_row_group(self):
+        """Test load_fold0_train_streamed filters multi-row-group parquet and projects required columns."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            train_path = tmp / "train.parquet"
+
+            rg1 = {
+                "spectrum_id": ["s1", "s2"],
+                "molecule_id": ["m1", "m2"],
+                "smiles": ["CCO", "CCN"],
+                "precursor_mz": [47.05, 46.07],
+                "adduct": ["[M+H]+", "[M+H]+"],
+                "polarity": ["positive", "positive"],
+                "instrument_type": ["timsTOF", "timsTOF"],
+                "ms2_mzs": [[30.0, 45.0], [25.0, 40.0]],
+                "ms2_normalized_intensities": [[0.5, 1.0], [0.8, 1.0]],
+                "collision_energy_ev": [20.0, 25.0],
+                "unused_large_text": ["LARGE_TEXT_1", "LARGE_TEXT_2"],
+            }
+            rg2 = {
+                "spectrum_id": ["s3", "s4"],
+                "molecule_id": ["m1", "m3"],
+                "smiles": ["CCO", "c1ccccc1O"],
+                "precursor_mz": [47.05, 95.05],
+                "adduct": ["[M+H]+", "[M+H]+"],
+                "polarity": ["positive", "positive"],
+                "instrument_type": ["timsTOF", "Orbitrap"],
+                "ms2_mzs": [[31.0, 47.0], [65.0, 95.0]],
+                "ms2_normalized_intensities": [[0.6, 1.0], [0.4, 1.0]],
+                "collision_energy_ev": [30.0, 35.0],
+                "unused_large_text": ["LARGE_TEXT_3", "LARGE_TEXT_4"],
+            }
+            rg3 = {
+                "spectrum_id": ["s5"],
+                "molecule_id": ["m4"],
+                "smiles": ["c1ccncc1"],
+                "precursor_mz": [80.05],
+                "adduct": ["[M+H]+"],
+                "polarity": ["positive"],
+                "instrument_type": ["timsTOF"],
+                "ms2_mzs": [[50.0, 80.0]],
+                "ms2_normalized_intensities": [[0.7, 1.0]],
+                "collision_energy_ev": [20.0],
+                "unused_large_text": ["LARGE_TEXT_5"],
+            }
+
+            schema = pa.schema([
+                ("spectrum_id", pa.string()),
+                ("molecule_id", pa.string()),
+                ("smiles", pa.string()),
+                ("precursor_mz", pa.float64()),
+                ("adduct", pa.string()),
+                ("polarity", pa.string()),
+                ("instrument_type", pa.string()),
+                ("ms2_mzs", pa.list_(pa.float64())),
+                ("ms2_normalized_intensities", pa.list_(pa.float64())),
+                ("collision_energy_ev", pa.float64()),
+                ("unused_large_text", pa.string()),
+            ])
+
+            with pq.ParquetWriter(str(train_path), schema=schema) as writer:
+                writer.write_table(pa.Table.from_pydict(rg1, schema=schema))
+                writer.write_table(pa.Table.from_pydict(rg2, schema=schema))
+                writer.write_table(pa.Table.from_pydict(rg3, schema=schema))
+
+            folds_df = pd.DataFrame({
+                "molecule_id": ["m1", "m2", "m3", "m4"],
+                "fold_identity": [0, 1, 1, 0],
+            })
+
+            train_f0 = harness.load_fold0_train_streamed(train_path, folds_df)
+
+            self.assertEqual(len(train_f0), 3)
+            self.assertEqual(set(train_f0["spectrum_id"]), {"s1", "s3", "s5"})
+            self.assertEqual(set(train_f0["molecule_id"]), {"m1", "m4"})
+            self.assertNotIn("unused_large_text", train_f0.columns)
+            self.assertIn("spectrum_id", train_f0.columns)
+            self.assertIn("precursor_mz", train_f0.columns)
+
+    def test_assemble_casmi_superpool_streaming_from_file_paths(self):
+        """Test assemble_casmi_superpool streaming from file paths and projection."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            v2_path = tmp / "v2_pool.parquet"
+            supp1_path = tmp / "supp1.parquet"
+            supp2_path = tmp / "supp2.parquet"
+
+            pd.DataFrame({
+                "mass": [100.0],
+                "scorer_key": ["KEY_V2"],
+                "smiles": ["CCO"],
+                "src": ["v2"],
+            }).to_parquet(v2_path, index=False)
+
+            pd.DataFrame({
+                "mono_mass": [150.0],
+                "key": ["KEY_SUPP1"],
+                "smiles": ["CCN"],
+                "src": ["supp1"],
+                "unused_heavy_blob": ["X" * 1000],
+            }).to_parquet(supp1_path, index=False)
+
+            pd.DataFrame({
+                "exact_mass": [200.0, 900.0],
+                "scorer_key": ["KEY_SUPP2", "KEY_OUT_OF_MASS"],
+                "smiles": ["CCCO", "C" * 50],
+                "src": ["supp2", "supp2"],
+            }).to_parquet(supp2_path, index=False)
+
+            queries_df = pd.DataFrame({"neutral_mass": [100.0, 150.0, 200.0]})
+
+            superpool = harness.assemble_casmi_superpool(
+                v2_path, [supp1_path, supp2_path], queries_df=queries_df
+            )
+
+            self.assertIsInstance(superpool, harness.CandidatePool)
+            self.assertEqual(superpool.size, 3)
+            self.assertIn("KEY_V2", superpool.ik14s)
+            self.assertIn("KEY_SUPP1", superpool.ik14s)
+            self.assertIn("KEY_SUPP2", superpool.ik14s)
+            self.assertNotIn("KEY_OUT_OF_MASS", superpool.ik14s)
+
+    def test_load_popularity_prior_maps_allowed_keys_chunked(self):
+        """Test load_popularity_prior_maps with allowed_keys chunked filtering."""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
+            f.write("inchikey14,pop,log1p_mesh,log1p_synonyms,scorer_key\n")
+            for i in range(50):
+                f.write(f"RAW_{i:02d},{i * 2.0},{i * 0.1},{i * 0.2},CANON_{i:02d}\n")
+            f.flush()
+            csv_path = f.name
+
+        allowed = {"CANON_05", "CANON_15", "RAW_25"}
+        maps = harness.load_popularity_prior_maps(csv_path, allowed_keys=allowed)
+
+        self.assertIn("CANON_05", maps["canon_pop"])
+        self.assertIn("CANON_15", maps["canon_pop"])
+        self.assertIn("RAW_25", maps["raw_pop"])
+        self.assertNotIn("CANON_01", maps["canon_pop"])
+        self.assertNotIn("RAW_01", maps["raw_pop"])
+        self.assertEqual(len(maps["canon_pop"]), 3)
+        self.assertAlmostEqual(maps["canon_pop"]["CANON_05"], 10.0)
+
+    def test_batch_score_spectrum_model_chunked_numerical_parity(self):
+        """Test numerical parity between cand_chunk_size=16 and unchunked scoring."""
+        if not harness.HAS_TORCH:
+            return
+
+        cfg = {
+            "width": 64,
+            "heads": 4,
+            "layers": 2,
+            "fp_bits": 128,
+            "temperature": 0.1,
+            "fp_score_weight": 1.0,
+            "min_peaks": 2,
+            "max_peaks": 30,
+        }
+        model = harness.SpectrumCandidateModel(cfg)
+        model.eval()
+        feat_handler = harness.FeatureHandler(fp_bits=128)
+
+        query_spectra = [
+            {
+                "mzs": [50.0, 70.0, 90.0, 110.0],
+                "intensities": [0.4, 0.7, 0.9, 1.0],
+                "precursor_mz": 120.0,
+                "adduct": "[M+H]+",
+                "polarity": "positive",
+                "collision_energy": 20.0,
+            },
+            {
+                "mzs": [50.0, 80.0, 110.0],
+                "intensities": [0.3, 0.8, 1.0],
+                "precursor_mz": 120.0,
+                "adduct": "[M+H]+",
+                "polarity": "positive",
+                "collision_energy": 30.0,
+            },
+        ]
+
+        base_smiles = [
+            "CCO", "CCN", "c1ccccc1O", "CC(=O)O", "CC(=O)C", "c1ccncc1",
+            "CCCC", "CCCCO", "c1ccc(O)cc1", "CC(C)O", "CCC(=O)O", "CCOC"
+        ]
+        candidate_smiles = base_smiles * 4
+
+        fp_cache_chunked: dict = {}
+        scores_chunked = harness.batch_score_spectrum_model(
+            model,
+            feat_handler,
+            cfg,
+            query_spectra,
+            candidate_smiles,
+            device="cpu",
+            cand_chunk_size=16,
+            fp_cache=fp_cache_chunked,
+        )
+
+        fp_cache_unchunked: dict = {}
+        scores_unchunked = harness.batch_score_spectrum_model(
+            model,
+            feat_handler,
+            cfg,
+            query_spectra,
+            candidate_smiles,
+            device="cpu",
+            cand_chunk_size=1024,
+            fp_cache=fp_cache_unchunked,
+        )
+
+        self.assertEqual(len(scores_chunked), len(candidate_smiles))
+        self.assertEqual(len(scores_unchunked), len(candidate_smiles))
+        np.testing.assert_allclose(scores_chunked, scores_unchunked, rtol=1e-5, atol=1e-5)
+
     def test_notebook_structure_and_cells(self):
         """Validate generated notebook schema and strict <60 line limit per code cell."""
         import nbformat

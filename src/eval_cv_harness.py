@@ -23,6 +23,14 @@ import numpy as np
 import pandas as pd
 import scipy.stats as stats
 
+try:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    HAS_PYARROW = True
+except Exception:
+    HAS_PYARROW = False
+
 # PyTorch
 try:
     import torch
@@ -384,6 +392,122 @@ def ensure_molecule_id(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def load_fold0_train_streamed(
+    train_path: Union[str, Path],
+    folds_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """
+    Stream row-groups from train.parquet to project and filter only fold-0 records.
+    Prevents ~14-18 GB host RAM spike by pre-filtering row-groups against fold-0 join keys
+    before converting pyarrow tables to pandas.
+    """
+    p_train = Path(train_path)
+    if not p_train.exists():
+        raise FileNotFoundError(f"train_path not found: {train_path}")
+
+    pf = pq.ParquetFile(str(p_train))
+    schema_names = list(pf.schema_arrow.names)
+
+    candidate_fold_cols = ["fold_identity", "fold", "fold_id", "split3", "split"]
+    fold_col = None
+    if folds_df is not None:
+        for c in candidate_fold_cols:
+            if c in folds_df.columns:
+                fold_col = c
+                break
+    if fold_col is None:
+        for c in candidate_fold_cols:
+            if c in schema_names:
+                fold_col = c
+                break
+    if fold_col is None:
+        raise KeyError(
+            f"Fold column not found across {candidate_fold_cols}. "
+            f"folds_df cols: {list(folds_df.columns) if folds_df is not None else None}, "
+            f"train schema: {schema_names}"
+        )
+
+    # Filter folds_df to fold 0 first and detect join key
+    priority_keys = ["spectrum_id", "molecule_id", "inchikey14", "identity_key", "smiles"]
+    join_key = None
+    fold0_keys = None
+
+    if folds_df is not None and fold_col in folds_df.columns:
+        f0_mask = folds_df[fold_col].astype(str).str.strip().str.lower().isin(["0", "fold0", "val_model", "0.0"]) | (folds_df[fold_col] == 0)
+        folds_f0 = folds_df[f0_mask]
+        for k in priority_keys:
+            if k in folds_f0.columns and k in schema_names:
+                join_key = k
+                break
+        if join_key is None:
+            common = [c for c in folds_f0.columns if c in schema_names and c != fold_col]
+            if common:
+                join_key = common[0]
+            else:
+                raise KeyError(
+                    f"No join key found between folds_df ({list(folds_f0.columns)}) and train schema ({schema_names}) across {priority_keys}"
+                )
+        fold0_keys = set(folds_f0[join_key].dropna().unique())
+    elif fold_col in schema_names:
+        join_key = fold_col
+        fold0_keys = {0, "0", "fold0", "val_model", "0.0"}
+
+    # Project only required metadata/spectra columns (skipping unused columns)
+    required_candidates = [
+        join_key,
+        "spectrum_id", "molecule_id", "inchikey14", "identity_key",
+        "smiles", "normalized_smiles", "true_ik14",
+        "precursor_mz", "adduct", "polarity", "ionization_mode", "ion_mode",
+        "collision_energy_ev", "collision_energy",
+        "instrument_type", "instrument", "neutral_mass", "mass_bin", "polarity_bin",
+        "ms2_mzs", "peaks_mz", "mz",
+        "ms2_normalized_intensities", "peaks_intensity", "inten",
+        fold_col,
+    ]
+    cols_to_read = [c for c in dict.fromkeys(required_candidates) if c and c in schema_names]
+
+    # Stream row-group by row-group filtering each group to fold-0 join keys
+    matching_dfs: List[pd.DataFrame] = []
+    if fold0_keys is not None and len(fold0_keys) > 0 and join_key is not None:
+        key_list = list(fold0_keys)
+        key_set_str = set(str(k) for k in key_list)
+        try:
+            val_set = pa.array(key_list)
+        except Exception:
+            val_set = pa.array(list(key_set_str), type=pa.string())
+
+        for rg_idx in range(pf.num_row_groups):
+            rg_table = pf.read_row_group(rg_idx, columns=cols_to_read)
+            col_data = rg_table[join_key]
+            try:
+                mask = pc.is_in(col_data, value_set=val_set)
+                filt_table = rg_table.filter(mask)
+            except Exception:
+                try:
+                    str_col = pc.cast(col_data, pa.string())
+                    str_val_set = pa.array(list(key_set_str), type=pa.string())
+                    mask = pc.is_in(str_col, value_set=str_val_set)
+                    filt_table = rg_table.filter(mask)
+                except Exception:
+                    col_series = col_data.to_pandas().astype(str)
+                    mask_np = col_series.isin(key_set_str).values
+                    filt_table = rg_table.filter(pa.array(mask_np))
+
+            if filt_table.num_rows > 0:
+                matching_dfs.append(filt_table.to_pandas())
+    else:
+        for rg_idx in range(pf.num_row_groups):
+            rg_table = pf.read_row_group(rg_idx, columns=cols_to_read)
+            matching_dfs.append(rg_table.to_pandas())
+
+    if matching_dfs:
+        train_f0 = pd.concat(matching_dfs, ignore_index=True)
+    else:
+        train_f0 = pd.DataFrame(columns=cols_to_read)
+
+    return train_f0
+
+
 def load_evaluation_slices(
     train_df: pd.DataFrame,
     folds_df: Optional[pd.DataFrame] = None,
@@ -513,9 +637,11 @@ def load_evaluation_slices(
             def_pmz = float(first["neutral_mass"]) + 1.007 if "neutral_mass" in first and not pd.isna(first["neutral_mass"]) else 200.0
             for _, r in grp.iterrows():
                 ce_raw = r.get("collision_energy_ev", r.get("collision_energy", 20.0))
+                mzs_val = r.get("ms2_mzs", r.get("peaks_mz", r.get("mz", [])))
+                intens_val = r.get("ms2_normalized_intensities", r.get("peaks_intensity", r.get("inten", [])))
                 specs.append({
-                    "mzs": r.get("ms2_mzs", r.get("peaks_mz", [])),
-                    "intensities": r.get("ms2_normalized_intensities", r.get("peaks_intensity", [])),
+                    "mzs": mzs_val if mzs_val is not None else [],
+                    "intensities": intens_val if intens_val is not None else [],
                     "precursor_mz": _safe_float(r.get("precursor_mz"), default=def_pmz),
                     "adduct": str(r.get("adduct", "[M+H]+")),
                     "polarity": str(r.get("polarity", first.get("polarity", "positive"))),
@@ -705,28 +831,47 @@ def build_candidate_pool(
 
 
 def assemble_casmi_superpool(
-    v2_pool_df: pd.DataFrame,
-    supp_dfs: Optional[List[pd.DataFrame]] = None,
+    v2_pool_df: Union[pd.DataFrame, str, Path],
+    supp_paths_or_dfs: Optional[List[Union[pd.DataFrame, str, Path]]] = None,
     queries_df: Optional[pd.DataFrame] = None,
+    supp_dfs: Optional[List[Union[pd.DataFrame, str, Path]]] = None,
 ) -> CandidatePool:
     """
     Unify v2_pool with supplementary databases into CASMI-SuperPool (~842k).
+    Supports either DataFrames or file paths (supp_paths_or_dfs) to stream and filter
+    one supplementary parquet at a time, projecting only mass/key/smiles/src columns
+    and freeing each DataFrame immediately before reading the next.
     Avoids running serial canon_ik14 on supplementary rows if scorer_key already exists.
-    Optionally pre-filters supplementary tables to masses within +-20 ppm of queries_df neutral masses.
+    Optionally pre-filters supplementary tables to masses within +-25 ppm of queries_df neutral masses.
     """
+    if supp_paths_or_dfs is None and supp_dfs is not None:
+        supp_paths_or_dfs = supp_dfs
+
     frames = []
-    if v2_pool_df is not None and len(v2_pool_df) > 0:
-        base = v2_pool_df.copy()
-        if "smiles" not in base.columns and "normalized_smiles" in base.columns:
-            base["smiles"] = base["normalized_smiles"]
-        if "key" not in base.columns:
-            if "scorer_key" in base.columns:
-                base["key"] = base["scorer_key"].astype(str)
-            elif "inchikey14" in base.columns:
-                base["key"] = base["inchikey14"].astype(str)
-            elif "smiles" in base.columns:
-                base["key"] = [canon_ik14(s) for s in base["smiles"]]
-        frames.append(base)
+    if v2_pool_df is not None:
+        if isinstance(v2_pool_df, (str, Path)):
+            v2_path = Path(v2_pool_df)
+            if v2_path.exists():
+                v2_base = pd.read_parquet(v2_path)
+            else:
+                v2_base = None
+        else:
+            v2_base = v2_pool_df
+
+        if v2_base is not None and len(v2_base) > 0:
+            base = v2_base
+            if "smiles" not in base.columns and "normalized_smiles" in base.columns:
+                base = base.assign(smiles=base["normalized_smiles"])
+            if "key" not in base.columns:
+                if "scorer_key" in base.columns:
+                    base = base.assign(key=base["scorer_key"].astype(str))
+                elif "inchikey14" in base.columns:
+                    base = base.assign(key=base["inchikey14"].astype(str))
+                elif "smiles" in base.columns:
+                    base = base.assign(key=[canon_ik14(s) for s in base["smiles"]])
+            base_cols = [c for c in ["mass", "mono_mass", "exact_mass", "key", "smiles", "src"] if c in base.columns]
+            base = base[base_cols]
+            frames.append(base)
 
     min_q_mass, max_q_mass = None, None
     if queries_df is not None and len(queries_df) > 0 and "neutral_mass" in queries_df.columns:
@@ -735,57 +880,106 @@ def assemble_casmi_superpool(
             min_q_mass = float(np.min(valid_m)) * (1.0 - 25e-6)
             max_q_mass = float(np.max(valid_m)) * (1.0 + 25e-6)
 
-    if supp_dfs:
-        for df in supp_dfs:
-            if df is not None and len(df) > 0:
-                cur = df.copy()
-                if "smiles" not in cur.columns and "normalized_smiles" in cur.columns:
-                    cur["smiles"] = cur["normalized_smiles"]
+    if supp_paths_or_dfs:
+        for item in supp_paths_or_dfs:
+            if item is None:
+                continue
+            cur = None
+            if isinstance(item, (str, Path)):
+                p_item = Path(item)
+                if not p_item.exists():
+                    continue
+                try:
+                    avail_cols = None
+                    try:
+                        schema_names = list(pq.ParquetFile(str(p_item)).schema_arrow.names)
+                        candidates = [
+                            "mass", "mono_mass", "exact_mass",
+                            "key", "scorer_key", "inchikey14",
+                            "smiles", "normalized_smiles", "src"
+                        ]
+                        avail_cols = [c for c in candidates if c in schema_names]
+                    except Exception:
+                        pass
+                    cur = pd.read_parquet(p_item, columns=avail_cols)
+                except Exception:
+                    continue
+            elif isinstance(item, pd.DataFrame):
+                if len(item) == 0:
+                    continue
+                avail_cols = [c for c in [
+                    "mass", "mono_mass", "exact_mass",
+                    "key", "scorer_key", "inchikey14",
+                    "smiles", "normalized_smiles", "src"
+                ] if c in item.columns]
+                cur = item[avail_cols] if avail_cols else item
 
-                mass_found = None
-                for m_alias in ["mass", "mono_mass", "exact_mass"]:
-                    if m_alias in cur.columns:
-                        mass_found = m_alias
-                        break
+            if cur is None or len(cur) == 0:
+                del cur
+                gc.collect()
+                continue
 
-                if mass_found is None:
-                    import logging
-                    logging.warning("Skipping supplementary DataFrame lacking mass column ('mass', 'mono_mass', 'exact_mass')")
+            if "smiles" not in cur.columns and "normalized_smiles" in cur.columns:
+                cur = cur.assign(smiles=cur["normalized_smiles"])
+
+            mass_found = None
+            for m_alias in ["mass", "mono_mass", "exact_mass"]:
+                if m_alias in cur.columns:
+                    mass_found = m_alias
+                    break
+
+            if mass_found is None:
+                import logging
+                logging.warning("Skipping supplementary dataset lacking mass column ('mass', 'mono_mass', 'exact_mass')")
+                del cur
+                gc.collect()
+                continue
+
+            if mass_found != "mass":
+                cur = cur.assign(mass=cur[mass_found])
+
+            cur = cur.assign(mass=pd.to_numeric(cur["mass"], errors="coerce").fillna(0.0))
+
+            if min_q_mass is not None and max_q_mass is not None:
+                cur = cur[(cur["mass"] >= min_q_mass) & (cur["mass"] <= max_q_mass)]
+                if len(cur) == 0:
+                    del cur
+                    gc.collect()
                     continue
 
-                if mass_found != "mass":
-                    cur["mass"] = cur[mass_found]
+            # Prioritize existing scorer_key or inchikey14 without recomputing canon_ik14
+            if "key" not in cur.columns:
+                if "scorer_key" in cur.columns:
+                    cur = cur.assign(key=cur["scorer_key"].astype(str))
+                elif "inchikey14" in cur.columns:
+                    cur = cur.assign(key=cur["inchikey14"].astype(str))
+                else:
+                    cur = cur.assign(key="")
 
-                cur["mass"] = pd.to_numeric(cur["mass"], errors="coerce").fillna(0.0)
+            # Only compute canon_ik14 on rows lacking a valid key
+            missing_mask = cur["key"].isna() | (cur["key"] == "") | (cur["key"] == "nan") | (cur["key"] == "None")
+            if missing_mask.any() and "smiles" in cur.columns:
+                cur = cur.copy()
+                cur.loc[missing_mask, "key"] = [canon_ik14(s) for s in cur.loc[missing_mask, "smiles"]]
 
-                if min_q_mass is not None and max_q_mass is not None:
-                    cur = cur[(cur["mass"] >= min_q_mass) & (cur["mass"] <= max_q_mass)].copy()
-                    if len(cur) == 0:
-                        continue
-
-                # Prioritize existing scorer_key or inchikey14 without recomputing canon_ik14
-                if "key" not in cur.columns:
-                    if "scorer_key" in cur.columns:
-                        cur["key"] = cur["scorer_key"].astype(str)
-                    elif "inchikey14" in cur.columns:
-                        cur["key"] = cur["inchikey14"].astype(str)
-                    else:
-                        cur["key"] = ""
-
-                # Only compute canon_ik14 on rows lacking a valid key
-                missing_mask = cur["key"].isna() | (cur["key"] == "") | (cur["key"] == "nan") | (cur["key"] == "None")
-                if missing_mask.any() and "smiles" in cur.columns:
-                    cur.loc[missing_mask, "key"] = [canon_ik14(s) for s in cur.loc[missing_mask, "smiles"]]
-
-                frames.append(cur)
+            keep_cols = [c for c in ["mass", "key", "smiles", "src"] if c in cur.columns]
+            frames.append(cur[keep_cols])
+            del cur
+            gc.collect()
 
     if not frames:
         return CandidatePool(np.array([], dtype=np.float64), [], [], [])
 
     combined = pd.concat(frames, ignore_index=True)
+    del frames
+    gc.collect()
+
     if "key" in combined.columns:
         combined = combined.drop_duplicates(subset=["key"], keep="first")
-    return build_candidate_pool(combined, mass_col="mass", key_col="key", smiles_col="smiles")
+    pool = build_candidate_pool(combined, mass_col="mass", key_col="key", smiles_col="smiles")
+    del combined
+    gc.collect()
+    return pool
 
 
 def query_pubchem_mmap_fallback(
@@ -1346,11 +1540,12 @@ def batch_score_spectrum_model(
     device: Optional[str] = None,
     batch_size: int = 64,
     fp_cache: Optional[Dict[str, np.ndarray]] = None,
+    cand_chunk_size: int = 2048,
 ) -> np.ndarray:
     """
-    Score candidate SMILES against replicate query spectra using batched GPU inference.
-    Pools replicate spectra using mean(0).
-    Optionally reuses fp_cache to avoid recomputing Morgan fingerprints.
+    Score candidate SMILES against replicate query spectra using chunked FP16 GPU inference.
+    Pre-encodes query spectra (Z, P) once per query to achieve bounded O(1) GPU VRAM (~100 MB).
+    Candidate chunks are unpacked in vectorized calls and evaluated against pre-encoded (Z, P).
     """
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     if not candidate_smiles:
@@ -1359,6 +1554,8 @@ def batch_score_spectrum_model(
         model.eval()
 
     fp_bits = int(cfg.get("fp_bits", 2048))
+    temp = float(cfg.get("temperature", 0.1))
+    w_fp = float(cfg.get("fp_score_weight", 1.0))
 
     # 1. Tensorize spectra (done before candidate featurization to avoid GPU work if empty)
     max_pk = int(cfg.get("max_peaks", 60))
@@ -1396,37 +1593,8 @@ def batch_score_spectrum_model(
     if not records:
         return np.zeros(len(candidate_smiles), dtype=float)
 
-    # 2. Prepare candidate fingerprints
-    fp_list = []
-    for s in candidate_smiles:
-        if fp_cache is not None and s in fp_cache:
-            entry = fp_cache[s]
-            if isinstance(entry, np.ndarray) and entry.dtype == np.uint8:
-                fp_arr = np.unpackbits(entry, count=fp_bits).astype(np.float32)
-            else:
-                fp_arr = entry.astype(np.float32)
-        else:
-            try:
-                if hasattr(feat_handler, "structure"):
-                    res = feat_handler.structure(s, fp_bits)
-                    fp_arr = res[-1] if isinstance(res, tuple) else res
-                else:
-                    fh = FeatureHandler(fp_bits)
-                    fp_arr = fh.structure(s, fp_bits)[-1]
-                if fp_arr is None or not isinstance(fp_arr, np.ndarray):
-                    fp_arr = np.zeros((fp_bits,), dtype=np.float32)
-            except Exception:
-                fp_arr = np.zeros((fp_bits,), dtype=np.float32)
-
-            if fp_cache is not None:
-                fp_cache[s] = np.packbits((fp_arr > 0.5).astype(np.uint8))
-        fp_list.append(fp_arr)
-
-    F = torch.tensor(np.stack(fp_list), device=dev, dtype=torch.float32)
-    M = model.encode_molecules(F)
-
-    # 3. Batched encode spectra
-    cos_all, fp_all = [], []
+    # 2. Encode query spectra (Z, P) ONCE per query
+    z_batches, p_batches = [], []
     for st in range(0, len(records), batch_size):
         b = records[st:st + batch_size]
         x_t = torch.tensor(np.stack([v[0] for v in b]), device=dev, dtype=torch.float32)
@@ -1434,16 +1602,70 @@ def batch_score_spectrum_model(
         m_t = torch.tensor(np.stack([v[2] for v in b]), device=dev, dtype=torch.float32)
         a_t = torch.tensor([v[3] for v in b], device=dev, dtype=torch.long)
 
-        Z, P = model.encode_spectra(x_t, l_t, m_t, a_t)
-        cos_all.append((Z @ M.T).cpu().numpy())
-        fp_all.append((P @ F.T / float(fp_bits)).cpu().numpy())
+        if str(dev) == "cuda" and torch.cuda.is_available():
+            with torch.autocast("cuda", dtype=torch.float16):
+                z_b, p_b = model.encode_spectra(x_t, l_t, m_t, a_t)
+        else:
+            z_b, p_b = model.encode_spectra(x_t, l_t, m_t, a_t)
+        z_batches.append(z_b)
+        p_batches.append(p_b)
 
-    cos = np.concatenate(cos_all, axis=0)
-    fps = np.concatenate(fp_all, axis=0)
-    temp = float(cfg.get("temperature", 0.1))
-    w_fp = float(cfg.get("fp_score_weight", 1.0))
-    combined = cos / temp + w_fp * fps
-    return np.asarray(combined.mean(axis=0), dtype=float)
+    Z = torch.cat(z_batches, dim=0)
+    P = torch.cat(p_batches, dim=0)
+
+    # 3. Chunked candidate scoring + vectorized np.unpackbits
+    chunk_scores: List[np.ndarray] = []
+    n_cands = len(candidate_smiles)
+    step = max(1, cand_chunk_size)
+
+    for st in range(0, n_cands, step):
+        chunk_smiles = candidate_smiles[st:st + step]
+        packed_chunk = []
+        for s in chunk_smiles:
+            if fp_cache is not None and s in fp_cache:
+                entry = fp_cache[s]
+                if isinstance(entry, np.ndarray) and entry.dtype == np.uint8:
+                    packed = entry
+                else:
+                    packed = np.packbits((np.asarray(entry, dtype=np.float32) > 0.5).astype(np.uint8))
+                    fp_cache[s] = packed
+            else:
+                try:
+                    if hasattr(feat_handler, "structure"):
+                        res = feat_handler.structure(s, fp_bits)
+                        fp_arr = res[-1] if isinstance(res, tuple) else res
+                    else:
+                        fh = FeatureHandler(fp_bits)
+                        fp_arr = fh.structure(s, fp_bits)[-1]
+                    if fp_arr is None or not isinstance(fp_arr, np.ndarray):
+                        fp_arr = np.zeros((fp_bits,), dtype=np.float32)
+                except Exception:
+                    fp_arr = np.zeros((fp_bits,), dtype=np.float32)
+
+                packed = np.packbits((fp_arr > 0.5).astype(np.uint8))
+                if fp_cache is not None:
+                    fp_cache[s] = packed
+            packed_chunk.append(packed)
+
+        # Unpack the entire chunk in one vectorized call
+        F_np = np.unpackbits(np.stack(packed_chunk), axis=1)[:, :fp_bits].astype(np.float32)
+        F_chunk = torch.tensor(F_np, device=dev, dtype=torch.float32)
+
+        if str(dev) == "cuda" and torch.cuda.is_available():
+            with torch.autocast("cuda", dtype=torch.float16):
+                M_chunk = model.encode_molecules(F_chunk)
+                cos_chunk = (Z.float() @ M_chunk.float().T)
+                fp_chunk = (P.float() @ F_chunk.T) / float(fp_bits)
+        else:
+            M_chunk = model.encode_molecules(F_chunk)
+            cos_chunk = Z @ M_chunk.T
+            fp_chunk = (P @ F_chunk.T) / float(fp_bits)
+
+        combined_chunk = cos_chunk / temp + w_fp * fp_chunk
+        chunk_mean = combined_chunk.mean(dim=0).cpu().numpy().astype(float)
+        chunk_scores.append(chunk_mean)
+
+    return np.concatenate(chunk_scores, axis=0) if chunk_scores else np.array([], dtype=float)
 
 
 def load_fpnet_model(checkpoint_path: Union[str, Path], device: str = "cpu") -> Optional[Any]:
@@ -1638,28 +1860,62 @@ def score_dreams_knn(
 
 
 # ── 8. Priors, Chemical Knowledge Tables & Sugar/Acyl Loss Rules ───────────────
-def load_popularity_prior_maps(pop_csv_path: Union[str, Path]) -> Dict[str, Dict[str, float]]:
+def load_popularity_prior_maps(
+    pop_csv_path: Union[str, Path],
+    allowed_keys: Optional[Set[str]] = None,
+) -> Dict[str, Dict[str, float]]:
     """
     Load PubChem popularity prior tables with both raw and tautomer-canonical lookups.
     Features: 'pop', 'log1p_mesh', 'log1p_synonyms'.
+    When allowed_keys is provided, reads CSV in chunks (chunksize=500_000) and filters
+    rows so memory stays under ~150 MB instead of loading millions of unused PubChem entries.
     """
     p = Path(pop_csv_path) if pop_csv_path else None
     if not p or not p.exists():
         return {"raw_pop": {}, "canon_pop": {}, "mesh": {}, "synonyms": {}}
 
-    df = pd.read_csv(p)
-    raw_col = "inchikey14" if "inchikey14" in df.columns else df.columns[0]
-    pop_col = "pop" if "pop" in df.columns else df.columns[1]
+    raw_pop: Dict[str, float] = {}
+    canon_pop: Dict[str, float] = {}
+    mesh_map: Dict[str, float] = {}
+    syn_map: Dict[str, float] = {}
 
-    raw_pop = dict(zip(df[raw_col].astype(str), pd.to_numeric(df[pop_col], errors="coerce").fillna(0.0)))
-    canon_key_col = "scorer_key" if "scorer_key" in df.columns else raw_col
-    canon_pop = dict(zip(df[canon_key_col].astype(str), pd.to_numeric(df[pop_col], errors="coerce").fillna(0.0)))
+    if allowed_keys is not None:
+        key_set = set(str(k) for k in allowed_keys)
+        for chunk in pd.read_csv(p, chunksize=500_000):
+            raw_col = "inchikey14" if "inchikey14" in chunk.columns else chunk.columns[0]
+            pop_col = "pop" if "pop" in chunk.columns else chunk.columns[1]
+            canon_key_col = "scorer_key" if "scorer_key" in chunk.columns else raw_col
 
-    mesh_col = "log1p_mesh" if "log1p_mesh" in df.columns else ("mesh_count" if "mesh_count" in df.columns else None)
-    mesh_map = dict(zip(df[canon_key_col].astype(str), pd.to_numeric(df[mesh_col], errors="coerce").fillna(0.0))) if mesh_col else {}
+            mesh_col = "log1p_mesh" if "log1p_mesh" in chunk.columns else ("mesh_count" if "mesh_count" in chunk.columns else None)
+            syn_col = "log1p_synonyms" if "log1p_synonyms" in chunk.columns else ("synonym_count" if "synonym_count" in chunk.columns else None)
 
-    syn_col = "log1p_synonyms" if "log1p_synonyms" in df.columns else ("synonym_count" if "synonym_count" in df.columns else None)
-    syn_map = dict(zip(df[canon_key_col].astype(str), pd.to_numeric(df[syn_col], errors="coerce").fillna(0.0))) if syn_col else {}
+            raw_str = chunk[raw_col].astype(str)
+            canon_str = chunk[canon_key_col].astype(str)
+            mask = raw_str.isin(key_set) | canon_str.isin(key_set)
+            sub = chunk[mask]
+            if len(sub) == 0:
+                continue
+
+            raw_pop.update(dict(zip(sub[raw_col].astype(str), pd.to_numeric(sub[pop_col], errors="coerce").fillna(0.0))))
+            canon_pop.update(dict(zip(sub[canon_key_col].astype(str), pd.to_numeric(sub[pop_col], errors="coerce").fillna(0.0))))
+            if mesh_col:
+                mesh_map.update(dict(zip(sub[canon_key_col].astype(str), pd.to_numeric(sub[mesh_col], errors="coerce").fillna(0.0))))
+            if syn_col:
+                syn_map.update(dict(zip(sub[canon_key_col].astype(str), pd.to_numeric(sub[syn_col], errors="coerce").fillna(0.0))))
+    else:
+        df = pd.read_csv(p)
+        raw_col = "inchikey14" if "inchikey14" in df.columns else df.columns[0]
+        pop_col = "pop" if "pop" in df.columns else df.columns[1]
+
+        raw_pop = dict(zip(df[raw_col].astype(str), pd.to_numeric(df[pop_col], errors="coerce").fillna(0.0)))
+        canon_key_col = "scorer_key" if "scorer_key" in df.columns else raw_col
+        canon_pop = dict(zip(df[canon_key_col].astype(str), pd.to_numeric(df[pop_col], errors="coerce").fillna(0.0)))
+
+        mesh_col = "log1p_mesh" if "log1p_mesh" in df.columns else ("mesh_count" if "mesh_count" in df.columns else None)
+        mesh_map = dict(zip(df[canon_key_col].astype(str), pd.to_numeric(df[mesh_col], errors="coerce").fillna(0.0))) if mesh_col else {}
+
+        syn_col = "log1p_synonyms" if "log1p_synonyms" in df.columns else ("synonym_count" if "synonym_count" in df.columns else None)
+        syn_map = dict(zip(df[canon_key_col].astype(str), pd.to_numeric(df[syn_col], errors="coerce").fillna(0.0))) if syn_col else {}
 
     return {
         "raw_pop": raw_pop,

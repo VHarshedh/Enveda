@@ -25,6 +25,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -204,6 +207,81 @@ def find_manifest(stage: str, roots: Optional[List[str]] = None) -> Optional[Dic
             pass
     return None
 
+
+def _json_default(obj: Any) -> Any:
+    """NumPy-safe and Path-safe JSON default serializer."""
+    if isinstance(obj, (np.integer, np.int64, np.int32, np.int16, np.int8)):
+        return int(obj)
+    if isinstance(obj, (np.floating, np.float64, np.float32, np.float16)):
+        return float(obj)
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def stream_filtered_parquet(
+    parquet_path: Union[str, Path],
+    req_cols: List[str],
+    target_ids: Union[Set[Any], List[Any]],
+) -> pd.DataFrame:
+    """
+    Streams a parquet file row-group by row-group to avoid Host RAM spikes and OOM.
+    Reads only existing columns from req_cols, filters each row group to molecule_id in target_ids
+    in PyArrow before converting to pandas, and concatenates only the filtered chunks.
+    Periodically invokes gc.collect() during streaming.
+    """
+    pf = pq.ParquetFile(str(parquet_path))
+    schema_names = pf.schema_arrow.names
+    read_cols = [c for c in req_cols if c in schema_names]
+    if "molecule_id" not in read_cols:
+        raise ValueError("stream_filtered_parquet requires 'molecule_id' in columns")
+
+    target_set = set(target_ids)
+    if not target_set:
+        return pd.DataFrame(columns=read_cols)
+
+    mol_field = pf.schema_arrow.field("molecule_id")
+    try:
+        target_pa = pa.array(list(target_set), type=mol_field.type)
+        use_pc_is_in = True
+    except Exception:
+        target_str_set = {str(x) for x in target_set}
+        use_pc_is_in = False
+
+    chunks: List[pd.DataFrame] = []
+    for rg_idx in range(pf.num_row_groups):
+        rg_table = pf.read_row_group(rg_idx, columns=read_cols)
+        if use_pc_is_in:
+            try:
+                mask = pc.is_in(rg_table["molecule_id"], value_set=target_pa)
+                filtered_table = rg_table.filter(mask)
+            except Exception:
+                mol_ids = rg_table["molecule_id"].to_pylist()
+                bool_mask = [x in target_set for x in mol_ids]
+                filtered_table = rg_table.filter(pa.array(bool_mask))
+        else:
+            mol_ids = rg_table["molecule_id"].to_pylist()
+            bool_mask = [str(x) in target_str_set for x in mol_ids]
+            filtered_table = rg_table.filter(pa.array(bool_mask))
+
+        if filtered_table.num_rows > 0:
+            chunks.append(filtered_table.to_pandas())
+        del rg_table, filtered_table
+        if (rg_idx + 1) % 10 == 0:
+            gc.collect()
+
+    if chunks:
+        df = pd.concat(chunks, ignore_index=True)
+    else:
+        df = pd.DataFrame(columns=read_cols)
+    del chunks
+    gc.collect()
+    return df
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. RDKit Descriptors & Fingerprints
 # ─────────────────────────────────────────────────────────────────────────────
@@ -366,10 +444,17 @@ def precompute_unique_fingerprints(
 
     num_workers = max_workers or min(4, os.cpu_count() or 1)
     if num_workers > 1 and n > 50:
+        parent_dir = str(Path(__file__).resolve().parent)
+        cur_pypath = os.environ.get("PYTHONPATH", "")
+        if parent_dir not in cur_pypath.split(os.pathsep):
+            os.environ["PYTHONPATH"] = f"{parent_dir}{os.pathsep}{cur_pypath}" if cur_pypath else parent_dir
+
+        cuda_inited = torch.cuda.is_initialized() if (hasattr(torch, "cuda") and hasattr(torch.cuda, "is_initialized")) else False
+        use_fork = (sys.platform != "win32") and not cuda_inited and ("fork" in multiprocessing.get_all_start_methods())
         chunk_size = min(2000, max(50, n // (num_workers * 4)))
         chunks = [unique_smiles[i : i + chunk_size] for i in range(0, n, chunk_size)]
         try:
-            ctx = multiprocessing.get_context("spawn")
+            ctx = multiprocessing.get_context("fork" if use_fork else "spawn")
             with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers, mp_context=ctx) as executor:
                 for results in executor.map(_process_smiles_chunk, chunks):
                     for s, fp_p, mc_p, d_vec in results:
@@ -377,10 +462,13 @@ def precompute_unique_fingerprints(
                         fp_matrix[idx] = fp_p
                         maccs_matrix[idx] = mc_p
                         desc_matrix[idx] = d_vec
+                        if n < 50000:
+                            _DESC_CACHE[s] = {d: float(d_vec[di]) for di, d in enumerate(RDKIT_DESCRIPTORS)}
             return FingerprintResult(smi2idx, fp_matrix, maccs_matrix, desc_matrix)
-        except Exception:
-            # Clean fallback to sequential processing
-            pass
+        except Exception as e:
+            warnings.warn(
+                f"[precompute_unique_fingerprints] ProcessPoolExecutor failed ({type(e).__name__}: {e}); falling back to sequential processing."
+            )
 
     for s in unique_smiles:
         _, fp_p, mc_p, d_vec = _compute_single_smiles_desc_and_fp(s)
@@ -388,6 +476,8 @@ def precompute_unique_fingerprints(
         fp_matrix[idx] = fp_p
         maccs_matrix[idx] = mc_p
         desc_matrix[idx] = d_vec
+        if n < 50000:
+            _DESC_CACHE[s] = {d: float(d_vec[di]) for di, d in enumerate(RDKIT_DESCRIPTORS)}
 
     return FingerprintResult(smi2idx, fp_matrix, maccs_matrix, desc_matrix)
 
@@ -535,12 +625,18 @@ def add_intra_query_consensus_features(
         best_cos = float(group["cos_sim"].max()) if "cos_sim" in group else 0.0
         best_tan = float(group["tan_sim"].max()) if "tan_sim" in group else 0.0
 
-        gap_fp_score[idx_slice] = (best_fp - group["fp_score"].values).astype(np.float32)
-        gap_log_prob[idx_slice] = (best_lp - group["log_prob"].values).astype(np.float32)
-        gap_canon_log_prob[idx_slice] = (best_clp - group["canon_log_prob"].values).astype(np.float32)
-        gap_rrf_score[idx_slice] = (best_rrf - group["rrf_score"].values).astype(np.float32)
-        gap_cos_sim[idx_slice] = (best_cos - group["cos_sim"].values).astype(np.float32)
-        gap_tan_sim[idx_slice] = (best_tan - group["tan_sim"].values).astype(np.float32)
+        if "fp_score" in group:
+            gap_fp_score[idx_slice] = (best_fp - group["fp_score"].values).astype(np.float32)
+        if "log_prob" in group:
+            gap_log_prob[idx_slice] = (best_lp - group["log_prob"].values).astype(np.float32)
+        if "canon_log_prob" in group:
+            gap_canon_log_prob[idx_slice] = (best_clp - group["canon_log_prob"].values).astype(np.float32)
+        if "rrf_score" in group:
+            gap_rrf_score[idx_slice] = (best_rrf - group["rrf_score"].values).astype(np.float32)
+        if "cos_sim" in group:
+            gap_cos_sim[idx_slice] = (best_cos - group["cos_sim"].values).astype(np.float32)
+        if "tan_sim" in group:
+            gap_tan_sim[idx_slice] = (best_tan - group["tan_sim"].values).astype(np.float32)
 
         # 3. Vectorized intra-query Tanimoto similarity
         smis = group["smiles"].tolist()
@@ -1182,7 +1278,7 @@ class SpectralEncoderModule(nn.Module):
             return pooled.unsqueeze(1), pooled
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def extract_spectral_embeddings(
     encoder_model: nn.Module,
     spectra_df: pd.DataFrame,
@@ -1250,8 +1346,9 @@ def extract_spectral_embeddings(
             batch = spec2fp.collate_spectra(b_items, top_k_peaks * 2, feat_dim)
             batch_dev = {k: v.to(device) for k, v in batch.items()}
 
-            with torch.autocast("cuda", dtype=torch.float16) if device.type == "cuda" else torch.no_grad():
-                memory, pooled = enc_runner(
+            runner = enc_mod if (device.type == "cuda" and len(b_items) < torch.cuda.device_count()) else enc_runner
+            with torch.autocast("cuda", dtype=torch.float16) if device.type == "cuda" else contextlib.nullcontext():
+                memory, pooled = runner(
                     peaks=batch_dev["peaks"],
                     pad_mask=batch_dev["pad_mask"],
                     adduct=batch_dev["adduct"],
@@ -1342,18 +1439,14 @@ class RerankerDataset(torch.utils.data.Dataset):
         self.maccs_matrix = maccs_matrix
         self._scaler = scaler
         self.fused_df = fused_df
+        n_rows = len(fused_df)
 
         # 1. Pre-extract full raw tabular matrix as contiguous float32 [N, F]
-        n_rows = len(fused_df)
-        n_feats = len(TABULAR_FEATURE_NAMES)
-        raw_tab = np.zeros((n_rows, n_feats), dtype=np.float32)
-        for fi, col in enumerate(TABULAR_FEATURE_NAMES):
-            if col in fused_df.columns:
-                raw_tab[:, fi] = pd.to_numeric(fused_df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float32)
-        self._raw_tab = np.ascontiguousarray(np.nan_to_num(raw_tab, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float32)
+        raw_tab = self._extract_raw_tab()
 
         # 2. Vectorized scaling
-        self._scaled_tab = self._compute_scaled_tab()
+        self._scaled_tab = self._compute_scaled_tab(raw_tab)
+        del raw_tab
 
         # 3. Pre-map all candidate SMILES to int32 indices in smi2idx
         smi_series = fused_df["smiles"].astype(str).values if "smiles" in fused_df.columns else []
@@ -1379,8 +1472,19 @@ class RerankerDataset(torch.utils.data.Dataset):
         """Lazy query slices for backward compatibility."""
         return [(mid, self.fused_df.iloc[start:end]) for mid, start, end in self.slice_bounds]
 
-    def _compute_scaled_tab(self) -> np.ndarray:
-        raw_clean = np.nan_to_num(self._raw_tab, nan=0.0, posinf=0.0, neginf=0.0)
+    def _extract_raw_tab(self) -> np.ndarray:
+        n_rows = len(self.fused_df)
+        n_feats = len(TABULAR_FEATURE_NAMES)
+        raw_tab = np.zeros((n_rows, n_feats), dtype=np.float32)
+        for fi, col in enumerate(TABULAR_FEATURE_NAMES):
+            if col in self.fused_df.columns:
+                raw_tab[:, fi] = pd.to_numeric(self.fused_df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float32)
+        return np.ascontiguousarray(np.nan_to_num(raw_tab, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float32)
+
+    def _compute_scaled_tab(self, raw_tab: Optional[np.ndarray] = None) -> np.ndarray:
+        if raw_tab is None:
+            raw_tab = self._extract_raw_tab()
+        raw_clean = np.nan_to_num(raw_tab, nan=0.0, posinf=0.0, neginf=0.0)
         if self._scaler is None:
             return np.ascontiguousarray(raw_clean, dtype=np.float32)
         means_vec = np.array([self._scaler.means.get(c, 0.0) for c in TABULAR_FEATURE_NAMES], dtype=np.float32)
@@ -1810,58 +1914,46 @@ class MRRAlignedLoss(nn.Module):
         if not has_pos.any():
             return 0.0 * logits.sum()
 
-        logits_valid_q = logits[has_pos]
-        labels_valid_q = labels[has_pos]
-        pad_valid_q = cand_pad_mask[has_pos]
+        logits_v = logits[has_pos]
+        labels_v = labels[has_pos]
+        pad_v = cand_pad_mask[has_pos]
+        valid_v = ~pad_v
 
         # 1. Masked ListNet / Softmax Cross-Entropy
-        p_true = labels_valid_q / labels_valid_q.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        log_p_pred = F.log_softmax(logits_valid_q, dim=-1)
+        p_true = (labels_v * valid_v.float()) / (labels_v * valid_v.float()).sum(dim=-1, keepdim=True).clamp_min(1.0)
+        log_p_pred = F.log_softmax(logits_v, dim=-1)
         listnet_loss = -(p_true * log_p_pred).sum(dim=-1).mean()
 
-        # 2. LambdaMRR Pairwise Margin Loss
-        pair_losses = []
-        for i in range(len(logits_valid_q)):
-            q_log = logits_valid_q[i]
-            q_lab = labels_valid_q[i]
-            q_pad = pad_valid_q[i]
+        # 2. Vectorized LambdaMRR Pairwise Margin Loss
+        pos_mask = (labels_v > 0.5) & valid_v
+        p_idx = pos_mask.int().argmax(dim=-1, keepdim=True)
+        pos_logit = logits_v.gather(dim=-1, index=p_idx)
 
-            pos_idx = torch.nonzero(q_lab > 0.5).squeeze(-1)
-            neg_idx = torch.nonzero((q_lab < 0.5) & (~q_pad)).squeeze(-1)
+        masked_logits_v = logits_v.detach().masked_fill(pad_v, -1e9)
+        B_v, C = logits_v.shape
+        order = torch.argsort(masked_logits_v, dim=-1, descending=True)
+        ranks = torch.empty_like(order, dtype=torch.float32)
+        ranks.scatter_(dim=-1, index=order, src=torch.arange(1, C + 1, dtype=torch.float32, device=logits_v.device).expand_as(order))
 
-            if len(pos_idx) == 0 or len(neg_idx) == 0:
-                continue
+        r_pos = ranks.gather(dim=-1, index=p_idx).clamp(min=1.0)
 
-            # Compute current detached ranks for all valid candidates in query
-            valid_idx = torch.nonzero(~q_pad).squeeze(-1)
-            v_logits = q_log[valid_idx].detach()
-            order = torch.argsort(v_logits, descending=True)
-            ranks = torch.empty_like(order, dtype=torch.float32)
-            ranks[order] = torch.arange(1, len(order) + 1, dtype=torch.float32, device=q_log.device)
-            cand_ranks = torch.zeros(len(q_log), dtype=torch.float32, device=q_log.device)
-            cand_ranks[valid_idx] = ranks
+        neg_mask = (labels_v < 0.5) & valid_v
+        k = min(self.top_hard_neg, C)
+        neg_logits = logits_v.masked_fill(~neg_mask, -1e9)
+        hardest_negs, hard_idx = torch.topk(neg_logits, k=k, dim=-1)
+        hardest_ranks = ranks.gather(dim=-1, index=hard_idx).clamp(min=1.0)
+        valid_hard_mask = neg_mask.gather(dim=-1, index=hard_idx)
 
-            p_idx = pos_idx[0]
-            pos_logit = q_log[p_idx]
-            r_pos = cand_ranks[p_idx].clamp(min=1.0)
+        lambda_weight = torch.abs((1.0 / r_pos) - (1.0 / hardest_ranks)).clamp(min=0.01).detach()
+        diffs = self.margin - (pos_logit - hardest_negs)
+        pair_loss_items = lambda_weight * F.relu(diffs)
 
-            neg_logits = q_log[neg_idx]
-            neg_ranks = cand_ranks[neg_idx].clamp(min=1.0)
+        neg_counts = valid_hard_mask.float().sum(dim=-1).clamp_min(1.0)
+        query_pair_loss = (pair_loss_items * valid_hard_mask.float()).sum(dim=-1) / neg_counts
 
-            # Top-K hardest negatives
-            k = min(self.top_hard_neg, len(neg_logits))
-            hardest_negs, hard_pos = torch.topk(neg_logits, k)
-            hardest_ranks = neg_ranks[hard_pos]
-
-            # LambdaMRR weight: |1/r_pos - 1/r_neg|
-            lambda_weight = torch.abs((1.0 / r_pos) - (1.0 / hardest_ranks)).clamp(min=0.01).detach()
-
-            # Pairwise margin loss: lambda_weight * relu(margin - (s_pos - s_neg))
-            diffs = self.margin - (pos_logit - hardest_negs)
-            pair_losses.append((lambda_weight * F.relu(diffs)).mean())
-
-        if pair_losses:
-            pairwise_loss = torch.stack(pair_losses).mean()
+        query_has_neg = neg_mask.sum(dim=-1) > 0
+        if query_has_neg.any():
+            pairwise_loss = query_pair_loss[query_has_neg].mean()
         else:
             pairwise_loss = 0.0 * logits.sum()
 
@@ -1893,42 +1985,28 @@ class ListMLEAndSmoothMRRLoss(nn.Module):
         if not has_pos.any():
             return 0.0 * logits.sum()
 
-        logits_v = logits[has_pos]
-        labels_v = labels[has_pos]
-        pad_v = cand_pad_mask[has_pos]
+        masked_logits = logits.masked_fill(~valid_mask, -1e9)
+        pos_mask = (labels > 0.5) & valid_mask
+        p_idx = pos_mask.int().argmax(dim=-1, keepdim=True)
+        s_pos = logits.gather(dim=-1, index=p_idx)
 
-        listmle_losses = []
-        smooth_mrr_losses = []
+        lse = torch.logsumexp(masked_logits, dim=-1, keepdim=True)
+        listmle = (lse - s_pos).squeeze(-1)
 
-        for i in range(len(logits_v)):
-            q_log = logits_v[i]
-            q_lab = labels_v[i]
-            q_pad = pad_v[i]
+        neg_mask = (labels < 0.5) & valid_mask
+        diff = (logits - s_pos) / self.tau
+        sig = torch.sigmoid(diff)
+        soft_rank = 1.0 + (sig * neg_mask.float()).sum(dim=-1)
+        soft_mrr = 1.0 / soft_rank
+        smooth_mrr = 1.0 - soft_mrr
 
-            pos_idx = torch.nonzero(q_lab > 0.5).squeeze(-1)
-            valid_idx = torch.nonzero(~q_pad).squeeze(-1)
-
-            if len(pos_idx) == 0 or len(valid_idx) == 0:
-                continue
-
-            p_idx = pos_idx[0]
-            s_pos = q_log[p_idx]
-            s_valid = q_log[valid_idx]
-
-            # ListMLE negative log-likelihood: log(sum(exp(s_valid))) - s_pos
-            lse = torch.logsumexp(s_valid, dim=0)
-            listmle_losses.append(lse - s_pos)
-
-            # Smooth MRR approximation
-            neg_idx = torch.nonzero((q_lab < 0.5) & (~q_pad)).squeeze(-1)
-            if len(neg_idx) > 0:
-                s_neg = q_log[neg_idx]
-                soft_rank = 1.0 + torch.sigmoid((s_neg - s_pos) / self.tau).sum()
-                soft_mrr = 1.0 / soft_rank
-                smooth_mrr_losses.append(1.0 - soft_mrr)
-
-        loss_mle = torch.stack(listmle_losses).mean() if listmle_losses else 0.0 * logits.sum()
-        loss_smooth = torch.stack(smooth_mrr_losses).mean() if smooth_mrr_losses else 0.0 * logits.sum()
+        loss_mle = listmle[has_pos].mean()
+        has_neg = neg_mask.sum(dim=-1) > 0
+        valid_smooth = has_pos & has_neg
+        if valid_smooth.any():
+            loss_smooth = smooth_mrr[valid_smooth].mean()
+        else:
+            loss_smooth = 0.0 * logits.sum()
 
         return loss_mle + (self.smooth_weight * loss_smooth)
 
@@ -2000,9 +2078,8 @@ def train_one_epoch(
         if cand_dropout > 0.0:
             rand_mask = (torch.rand_like(cand_pad_mask.float()) < cand_dropout) & (labels < 0.5)
             eff_cand_pad = cand_pad_mask | rand_mask
-            for b in range(eff_cand_pad.shape[0]):
-                if (~eff_cand_pad[b]).sum() <= 1:
-                    eff_cand_pad[b] = cand_pad_mask[b]
+            too_few = (~eff_cand_pad).sum(dim=1, keepdim=True) <= 1
+            eff_cand_pad = torch.where(too_few, cand_pad_mask, eff_cand_pad)
         else:
             eff_cand_pad = cand_pad_mask
 
@@ -2345,45 +2422,26 @@ def train_model_family_cv(
     vr_cache = cache_dir / f"{model_family}_vr.npy" if cache_dir else None
     te_cache = cache_dir / f"{model_family}_te.npy" if cache_dir else None
 
-    can_resume = (
-        oof_cache and oof_cache.is_file() and
-        (val_rank_df is None or (vr_cache and vr_cache.is_file())) and
-        (test_df is None or (te_cache and te_cache.is_file()))
-    )
-    if can_resume:
-        print(f"[{model_family}] Loading cached predictions from {cache_dir}...")
-        oof_logits = np.load(oof_cache).astype(np.float32)
-        vr_logits = np.load(vr_cache).astype(np.float32) if val_rank_df is not None else None
-        te_logits = np.load(te_cache).astype(np.float32) if test_df is not None else None
-        fold_models = []
-        for fi in range(n_splits):
-            ckpt = save_dir / f"{model_family}_fold{fi}.pt"
-            if ckpt.is_file():
-                m = create_model_fn().to("cpu")
-                m.load_state_dict(torch.load(ckpt, map_location="cpu"))
-                m.eval()
-                fold_models.append(m)
-        temp_df = fused_df.copy()
-        temp_df["neural_logit"] = oof_logits
-        metrics = compute_reranker_metrics(temp_df, score_col="neural_logit", truth_dict=norm_truth, prefix=model_family)
-        return oof_logits, vr_logits, te_logits, fold_models, metrics
-
     unique_mids = sorted(fused_df["molecule_id"].unique())
     hit_types = []
     median_masses = []
     mol_groups = {mid: g for mid, g in fused_df.groupby("molecule_id", sort=False)}
     for mid in unique_mids:
         g = mol_groups[mid]
-        if (g["in_both"] > 0).any():
+        if "in_both" in g and (g["in_both"] > 0).any():
             ht = 3
-        elif (g["in_fp"] > 0).any():
+        elif "in_fp" in g and (g["in_fp"] > 0).any():
             ht = 2
-        elif (g["in_gen"] > 0).any():
+        elif "in_gen" in g and (g["in_gen"] > 0).any():
             ht = 1
         else:
             ht = 0
         hit_types.append(ht)
-        median_masses.append(float(g["desc_MolWt"].median()))
+        mol_wt_median = float(g["desc_MolWt"].median()) if "desc_MolWt" in g else 100.0
+        median_masses.append(mol_wt_median)
+
+    del mol_groups
+    gc.collect()
 
     q_bins = min(5, len(unique_mids))
     try:
@@ -2402,11 +2460,6 @@ def train_model_family_cv(
     else:
         skf = StratifiedKFold(n_splits=n_actual_splits, shuffle=True, random_state=split_seed)
 
-    oof_logits = np.zeros(len(fused_df), dtype=np.float32)
-    vr_accum = np.zeros(len(val_rank_df), dtype=np.float32) if val_rank_df is not None else None
-    te_accum = np.zeros(len(test_df), dtype=np.float32) if test_df is not None else None
-    fold_models: List[nn.Module] = []
-
     mol_row_ranges = {}
     curr = 0
     for mid, group in fused_df.groupby("molecule_id", sort=False):
@@ -2414,7 +2467,7 @@ def train_model_family_cv(
         mol_row_ranges[mid] = (curr, curr + n)
         curr += n
 
-    # Assign fold assignments to fused_df
+    # Assign fold assignments to fused_df BEFORE can_resume check
     fused_df_folds = np.zeros(len(fused_df), dtype=int)
     for fold_i, (_, val_mol_idx) in enumerate(skf.split(unique_mids, strata)):
         for vi in val_mol_idx:
@@ -2422,6 +2475,41 @@ def train_model_family_cv(
             r_start, r_end = mol_row_ranges[mid]
             fused_df_folds[r_start:r_end] = fold_i
     fused_df["fold"] = fused_df_folds
+
+    can_resume = (
+        oof_cache and oof_cache.is_file() and
+        (val_rank_df is None or (vr_cache and vr_cache.is_file())) and
+        (test_df is None or (te_cache and te_cache.is_file()))
+    )
+    if can_resume:
+        print(f"[{model_family}] Loading cached predictions from {cache_dir}...")
+        oof_logits = np.load(oof_cache).astype(np.float32)
+        vr_logits = np.load(vr_cache).astype(np.float32) if val_rank_df is not None else None
+        te_logits = np.load(te_cache).astype(np.float32) if test_df is not None else None
+        fold_models = []
+        for fi in range(n_splits):
+            ckpt = save_dir / f"{model_family}_fold{fi}.pt"
+            if ckpt.is_file():
+                m = create_model_fn().to("cpu")
+                m.load_state_dict(torch.load(ckpt, map_location="cpu"))
+                m.eval()
+                fold_models.append(m)
+        score_cols = ["molecule_id"]
+        if "canon_ik14" in fused_df.columns:
+            score_cols.append("canon_ik14")
+        elif "smiles" in fused_df.columns:
+            score_cols.append("smiles")
+        temp_df = fused_df[score_cols].copy()
+        temp_df["neural_logit"] = oof_logits
+        metrics = compute_reranker_metrics(temp_df, score_col="neural_logit", truth_dict=norm_truth, prefix=model_family)
+        del temp_df
+        gc.collect()
+        return oof_logits, vr_logits, te_logits, fold_models, metrics
+
+    oof_logits = np.zeros(len(fused_df), dtype=np.float32)
+    vr_accum = np.zeros(len(val_rank_df), dtype=np.float32) if val_rank_df is not None else None
+    te_accum = np.zeros(len(test_df), dtype=np.float32) if test_df is not None else None
+    fold_models: List[nn.Module] = []
 
     epochs = cfg.get("epochs", 30)
     batch_size = cfg.get("batch_size", 16)
@@ -2453,15 +2541,13 @@ def train_model_family_cv(
             max_cands=cfg.get("max_cands", 128)
         )
 
-        train_num_workers = 2 if (device.type == "cuda" and len(train_ds) > 100) else 0
         train_loader = torch.utils.data.DataLoader(
             train_ds,
             batch_size=batch_size,
             shuffle=True,
             collate_fn=collate_reranker_batch,
-            num_workers=train_num_workers,
+            num_workers=0,
             pin_memory=(device.type == "cuda"),
-            persistent_workers=(train_num_workers > 0),
         )
 
         ckpt_path = save_dir / f"{model_family}_fold{fold_idx}.pt"
@@ -2491,6 +2577,13 @@ def train_model_family_cv(
             best_val_log = None
             no_improve_epochs = 0
 
+            eval_cols = ["molecule_id"]
+            if "canon_ik14" in val_sub.columns:
+                eval_cols.append("canon_ik14")
+            elif "smiles" in val_sub.columns:
+                eval_cols.append("smiles")
+            val_eval_df = val_sub[eval_cols].copy()
+
             for ep in range(epochs):
                 train_one_epoch(
                     model, train_loader, optimizer, scheduler, criterion, ema, amp_scaler, device,
@@ -2500,14 +2593,13 @@ def train_model_family_cv(
                 val_log, val_prb = predict_reranker(model, val_ds, batch_size=eval_batch_size, device=device)
                 ema.restore(model)
 
-                val_scored = add_neural_features(val_sub, val_log, val_prb)
-                v_metrics = compute_reranker_metrics(val_scored, score_col="neural_logit", truth_dict=norm_truth)
+                val_eval_df["neural_logit"] = val_log
+                v_metrics = compute_reranker_metrics(val_eval_df, score_col="neural_logit", truth_dict=norm_truth)
                 cur_mrr = v_metrics["mrr25"]
 
                 if cur_mrr >= best_mrr + 1e-4:
                     best_mrr = cur_mrr
-                    raw = model.module if is_multi_gpu else model
-                    best_state = copy.deepcopy(raw.state_dict())
+                    best_state = {k: v.detach().cpu().clone() for k, v in ema.shadow.items()}
                     best_val_log = val_log
                     no_improve_epochs = 0
                 else:
@@ -2515,9 +2607,10 @@ def train_model_family_cv(
                     if no_improve_epochs >= patience and ep >= 10:
                         break
 
+            del val_eval_df
+
             if best_state is None:
-                raw = model.module if is_multi_gpu else model
-                best_state = copy.deepcopy(raw.state_dict())
+                best_state = {k: v.detach().cpu().clone() for k, v in ema.shadow.items()}
                 best_val_log = val_log
 
             eval_model = create_model_fn().to(device)
@@ -2539,6 +2632,10 @@ def train_model_family_cv(
             oof_logits[r_start:r_end] = val_log[curr_val : curr_val + n]
             curr_val += n
 
+        # Free fold train/val datasets, loaders, and dataframes immediately before vr_ds/te_ds
+        del train_ds, val_ds, train_loader, train_sub, val_sub
+        gc.collect()
+
         if val_rank_df is not None:
             vr_ds = RerankerDataset(
                 val_rank_df, mol_pooled, mol_peaks, smi2idx, fp_matrix, maccs_matrix, fold_scaler,
@@ -2547,6 +2644,8 @@ def train_model_family_cv(
             f_vr_log, _ = predict_reranker(eval_dp, vr_ds, batch_size=eval_batch_size, device=device)
             z_vr_log = _query_zscore_array(f_vr_log, val_rank_df)
             vr_accum += z_vr_log / n_actual_splits
+            del vr_ds
+            gc.collect()
 
         if test_df is not None:
             te_ds = RerankerDataset(
@@ -2556,19 +2655,14 @@ def train_model_family_cv(
             f_te_log, _ = predict_reranker(eval_dp, te_ds, batch_size=eval_batch_size, device=device)
             z_te_log = _query_zscore_array(f_te_log, test_df)
             te_accum += z_te_log / n_actual_splits
+            del te_ds
+            gc.collect()
 
         if is_multi_gpu:
             del eval_dp
 
         eval_model = eval_model.cpu()
         fold_models.append(eval_model)
-
-        # Free fold datasets, loaders, and dataframes immediately
-        del train_ds, val_ds, train_loader, train_sub, val_sub
-        if 'vr_ds' in locals():
-            del vr_ds
-        if 'te_ds' in locals():
-            del te_ds
 
         gc.collect()
         if device.type == "cuda":
@@ -2581,9 +2675,16 @@ def train_model_family_cv(
         if te_accum is not None:
             np.save(cache_dir / f"{model_family}_te.npy", te_accum)
 
-    temp_df = fused_df.copy()
+    score_cols = ["molecule_id"]
+    if "canon_ik14" in fused_df.columns:
+        score_cols.append("canon_ik14")
+    elif "smiles" in fused_df.columns:
+        score_cols.append("smiles")
+    temp_df = fused_df[score_cols].copy()
     temp_df["neural_logit"] = oof_logits
     metrics = compute_reranker_metrics(temp_df, score_col="neural_logit", truth_dict=norm_truth, prefix=model_family)
+    del temp_df
+    gc.collect()
     return oof_logits, vr_accum, te_accum, fold_models, metrics
 
 
@@ -2792,6 +2893,8 @@ def predict_reranker(
     all_logits = []
     all_probs = []
 
+    base_model = model.module if isinstance(model, nn.DataParallel) else model
+
     for batch in loader:
         q_peaks = batch["q_peaks"].to(device)
         q_pool = batch["q_pool"].to(device)
@@ -2801,9 +2904,12 @@ def predict_reranker(
         cand_pad_mask = batch["cand_pad_mask"].to(device)
         peak_pad_mask = batch["peak_pad_mask"].to(device)
 
+        b_len = len(batch["molecule_ids"])
+        runner = base_model if (device.type == "cuda" and b_len < torch.cuda.device_count()) else model
+
         use_amp = (device.type == "cuda")
         with torch.autocast("cuda", dtype=torch.float16) if use_amp else torch.no_grad():
-            logits = model(q_peaks, q_pool, cand_fp, cand_maccs, cand_tab, cand_pad_mask, peak_pad_mask)
+            logits = runner(q_peaks, q_pool, cand_fp, cand_maccs, cand_tab, cand_pad_mask, peak_pad_mask)
             probs = F.softmax(logits, dim=-1)
 
         log_np = logits.cpu().numpy()
@@ -2851,7 +2957,12 @@ def compute_reranker_metrics(
         sorted_group = group.sort_values(score_col, ascending=False)
         seen_ciks = set()
         dedup_ciks = []
-        for cik in sorted_group["canon_ik14"]:
+        ciks_iterable = (
+            sorted_group["canon_ik14"]
+            if "canon_ik14" in sorted_group.columns
+            else [_get_canon_ik14(s) for s in sorted_group["smiles"]]
+        )
+        for cik in ciks_iterable:
             if cik and cik not in seen_ciks:
                 seen_ciks.add(cik)
                 dedup_ciks.append(cik)
@@ -2906,7 +3017,12 @@ def bootstrap_mrr_ci(
         sorted_group = group.sort_values(score_col, ascending=False)
         seen = set()
         ciks = []
-        for cik in sorted_group["canon_ik14"]:
+        ciks_iterable = (
+            sorted_group["canon_ik14"]
+            if "canon_ik14" in sorted_group.columns
+            else [_get_canon_ik14(s) for s in sorted_group["smiles"]]
+        )
+        for cik in ciks_iterable:
             if cik and cik not in seen:
                 seen.add(cik)
                 ciks.append(cik)

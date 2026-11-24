@@ -344,8 +344,8 @@ def build():
             fused_test['smiles'].tolist()
         ))
         print(f"Precomputing Morgan-4096, MACCS-167, and 2D descriptors for {len(all_smiles)} unique SMILES...")
-        smi2idx, fp_matrix, maccs_matrix = reranker.precompute_unique_fingerprints(all_smiles)
-        print(f"Fingerprint matrices: Morgan={fp_matrix.shape} ({fp_matrix.nbytes / 1e6:.1f} MB), MACCS={maccs_matrix.shape}")
+        smi2idx, fp_matrix, maccs_matrix, desc_matrix = reranker.precompute_unique_fingerprints(all_smiles)
+        print(f"Fingerprint matrices: Morgan={fp_matrix.shape} ({fp_matrix.nbytes / 1e6:.1f} MB), MACCS={maccs_matrix.shape}, Descriptors={desc_matrix.shape}")
         del all_smiles
         gc.collect()
     ''')
@@ -354,9 +354,11 @@ def build():
     code('''
     if not CFG['SMOKE_TEST']:
         print("Computing vectorized intra-query structural consensus features...")
-        fused_val_model = reranker.add_intra_query_consensus_features(fused_val_model, smi2idx, fp_matrix)
-        fused_val_rank = reranker.add_intra_query_consensus_features(fused_val_rank, smi2idx, fp_matrix)
-        fused_test = reranker.add_intra_query_consensus_features(fused_test, smi2idx, fp_matrix)
+        fused_val_model = reranker.add_intra_query_consensus_features(fused_val_model, smi2idx, fp_matrix, desc_matrix=desc_matrix)
+        fused_val_rank = reranker.add_intra_query_consensus_features(fused_val_rank, smi2idx, fp_matrix, desc_matrix=desc_matrix)
+        fused_test = reranker.add_intra_query_consensus_features(fused_test, smi2idx, fp_matrix, desc_matrix=desc_matrix)
+        del desc_matrix
+        gc.collect()
 
         global_scaler = reranker.TabularScaler()
         global_scaler.fit(fused_val_model)
@@ -398,13 +400,11 @@ def build():
     if not CFG['SMOKE_TEST']:
         print("Extracting spectral peak and pooled embeddings for val_model, val_rank, and test...")
         req_cols = ['molecule_id', 'mz', 'inten', 'precursor_mz', 'adduct', 'ce', 'instrument', 'polarity']
-        train_spec = pd.read_parquet(paths['train'], columns=req_cols)
+        target_ids = set(val_model_ids + val_rank_ids)
+        train_spec = reranker.stream_filtered_parquet(paths['train'], req_cols, target_ids)
         test_spec = pd.read_parquet(paths['test'], columns=req_cols)
 
-        all_spec = pd.concat([
-            train_spec[train_spec['molecule_id'].isin(val_model_ids + val_rank_ids)],
-            test_spec
-        ], ignore_index=True)
+        all_spec = pd.concat([train_spec, test_spec], ignore_index=True)
         del train_spec, test_spec
         gc.collect()
 
@@ -439,6 +439,8 @@ def build():
             cand_dropout=CFG['cand_dropout'], val_rank_df=fused_val_rank, test_df=fused_test, split_seed=42
         )
         print(f"Model A (Seed 42) OOF MRR@25: {m_a42.get('nn_setrank_s42_mrr25', 0.0):.4f}")
+        del models_a42
+        gc.collect()
     ''')
 
     # 18. Model A (Seed 1337)
@@ -460,6 +462,8 @@ def build():
             cand_dropout=CFG['cand_dropout'], val_rank_df=fused_val_rank, test_df=fused_test, split_seed=42
         )
         print(f"Model A (Seed 1337) OOF MRR@25: {m_a1337.get('nn_setrank_s1337_mrr25', 0.0):.4f}")
+        del models_a1337
+        gc.collect()
     ''')
 
     # 19. Model B (Seed 42)
@@ -481,6 +485,8 @@ def build():
             cand_dropout=CFG['cand_dropout'], val_rank_df=fused_val_rank, test_df=fused_test, split_seed=42
         )
         print(f"Model B (BilinearDeepSets) OOF MRR@25: {m_b.get('nn_bilinear_mrr25', 0.0):.4f}")
+        del models_b
+        gc.collect()
     ''')
 
     # 20. Model C (Seed 2026)
@@ -502,6 +508,8 @@ def build():
             cand_dropout=CFG['cand_dropout'], val_rank_df=fused_val_rank, test_df=fused_test, split_seed=42
         )
         print(f"Model C (ListMLE + SmoothMRR) OOF MRR@25: {m_c.get('nn_listmle_mrr25', 0.0):.4f}")
+        del models_c
+        gc.collect()
     ''')
 
     # 21. Attach predictions and compute query Z-scores
@@ -658,7 +666,7 @@ def build():
             ceilings=dict(val_model=ceiling_vm, val_rank=ceiling_vr),
             ensemble_weights=blend_stats,
         )
-        (OUT / 'stage09a_metrics.json').write_text(json.dumps(all_metrics, indent=2))
+        (OUT / 'stage09a_metrics.json').write_text(json.dumps(all_metrics, indent=2, default=reranker._json_default))
 
         manifest = dict(
             stage="stage09a_reranker",
@@ -674,7 +682,7 @@ def build():
             heldout_ids_hash=heldout_hash,
             fp_spec=evalkit.FP_SPEC,
         )
-        (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+        (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2, default=reranker._json_default))
         print(f"Stage 09a Complete in {round((time.perf_counter() - START_TIME)/60, 2)} minutes. Manifest written.")
     ''')
 
