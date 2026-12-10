@@ -227,10 +227,11 @@ def stream_filtered_parquet(
     parquet_path: Union[str, Path],
     req_cols: List[str],
     target_ids: Union[Set[Any], List[Any]],
+    batch_size: int = 32768,
 ) -> pd.DataFrame:
     """
-    Streams a parquet file row-group by row-group to avoid Host RAM spikes and OOM.
-    Reads only existing columns from req_cols, filters each row group to molecule_id in target_ids
+    Streams a parquet file batch-by-batch to avoid Host RAM spikes and OOM.
+    Reads only existing columns from req_cols, filters each batch to molecule_id in target_ids
     in PyArrow before converting to pandas, and concatenates only the filtered chunks.
     Periodically invokes gc.collect() during streaming.
     """
@@ -253,8 +254,8 @@ def stream_filtered_parquet(
         use_pc_is_in = False
 
     chunks: List[pd.DataFrame] = []
-    for rg_idx in range(pf.num_row_groups):
-        rg_table = pf.read_row_group(rg_idx, columns=read_cols)
+    for b_idx, batch in enumerate(pf.iter_batches(batch_size=batch_size, columns=read_cols)):
+        rg_table = pa.Table.from_batches([batch])
         if use_pc_is_in:
             try:
                 mask = pc.is_in(rg_table["molecule_id"], value_set=target_pa)
@@ -270,8 +271,8 @@ def stream_filtered_parquet(
 
         if filtered_table.num_rows > 0:
             chunks.append(filtered_table.to_pandas())
-        del rg_table, filtered_table
-        if (rg_idx + 1) % 10 == 0:
+        del batch, rg_table, filtered_table
+        if (b_idx + 1) % 10 == 0:
             gc.collect()
 
     if chunks:
@@ -534,6 +535,11 @@ def _normalize_truth_cik(t_val: Any) -> str:
         return ""
     if len(s) == 27 and s[14] == "-" and s[25] == "-":
         return s[:14]
+    if evalkit is not None and hasattr(evalkit, "_IK14_CACHE") and s in evalkit._IK14_CACHE:
+        return evalkit._IK14_CACHE[s]
+    if len(s) == 14 and s.isalpha() and s.isupper():
+        if any(c not in "BCNOPSFI" for c in s):
+            return s
     mol = Chem.MolFromSmiles(s)
     if mol is not None:
         cik = _get_canon_ik14(s)
@@ -2052,11 +2058,11 @@ def train_one_epoch(
     model: nn.Module,
     loader: torch.utils.data.DataLoader,
     optimizer: torch.optim.Optimizer,
-    scheduler: Optional[Any],
-    criterion: nn.Module,
-    ema: Optional[EMAModel],
-    scaler: Optional[torch.cuda.amp.GradScaler],
-    device: torch.device,
+    scheduler: Optional[Any] = None,
+    criterion: Optional[nn.Module] = None,
+    ema: Optional[EMAModel] = None,
+    scaler: Optional[torch.cuda.amp.GradScaler] = None,
+    device: torch.device = torch.device("cpu"),
     grad_clip: float = 1.0,
     cand_dropout: float = 0.0,
 ) -> float:
@@ -2085,9 +2091,12 @@ def train_one_epoch(
 
         optimizer.zero_grad()
 
+        base_model = model.module if isinstance(model, nn.DataParallel) else model
+        runner = base_model if (device.type == "cuda" and len(batch["molecule_ids"]) < torch.cuda.device_count()) else model
+
         use_amp = (device.type == "cuda" and scaler is not None)
         with torch.autocast("cuda", dtype=torch.float16) if use_amp else contextlib.nullcontext():
-            logits = model(q_peaks, q_pool, cand_fp, cand_maccs, cand_tab, eff_cand_pad, peak_pad_mask)
+            logits = runner(q_peaks, q_pool, cand_fp, cand_maccs, cand_tab, eff_cand_pad, peak_pad_mask)
             loss = criterion(logits, labels, eff_cand_pad)
 
         if use_amp:
@@ -2137,22 +2146,28 @@ def evaluate_reranker(
         cand_pad_mask = batch["cand_pad_mask"].to(device)
         peak_pad_mask = batch["peak_pad_mask"].to(device)
 
+        b_len = len(batch["molecule_ids"])
+        base_model = model.module if isinstance(model, nn.DataParallel) else model
+        runner = base_model if (device.type == "cuda" and b_len < torch.cuda.device_count()) else model
+
         use_amp = (device.type == "cuda")
         with torch.autocast("cuda", dtype=torch.float16) if use_amp else torch.no_grad():
-            logits = model(q_peaks, q_pool, cand_fp, cand_maccs, cand_tab, cand_pad_mask, peak_pad_mask)
+            logits = runner(q_peaks, q_pool, cand_fp, cand_maccs, cand_tab, cand_pad_mask, peak_pad_mask)
             probs = F.softmax(logits, dim=-1)
 
         log_np = logits.cpu().numpy()
         prob_np = probs.cpu().numpy()
         pad_np = cand_pad_mask.cpu().numpy()
 
-        for b in range(len(batch["molecule_ids"])):
+        for b in range(b_len):
             v_len = int((~pad_np[b]).sum())
             all_logits.extend(log_np[b, :v_len])
             all_probs.extend(prob_np[b, :v_len])
 
     if hasattr(loader.dataset, "fused_df"):
-        val_df = loader.dataset.fused_df.copy()
+        val_sub = loader.dataset.fused_df
+        cols = [c for c in ["molecule_id", "canon_ik14", "smiles"] if c in val_sub.columns]
+        val_df = val_sub[cols].copy()
     else:
         val_df = pd.concat([g for _, g in queries], ignore_index=True)
 
@@ -2938,15 +2953,22 @@ def compute_reranker_metrics(
     """
     mrrs, top1s, top5s, top25s = [], [], [], []
 
-    # Pre-normalize truth_dict once per call so per-query loop does not call RDKit
+    # Pre-normalize truth_dict once per call strictly for IDs in df
     clean_truth: Dict[str, str] = {}
-    for mid, t_val in (truth_dict or {}).items():
-        if isinstance(t_val, str) and len(t_val) == 14 and t_val.isalpha() and t_val.isupper():
-            clean_truth[str(mid)] = t_val
-        else:
-            c = _normalize_truth_cik(t_val)
-            if c:
-                clean_truth[str(mid)] = c
+    if truth_dict and "molecule_id" in df.columns:
+        for mid in df["molecule_id"].unique():
+            mid_str = str(mid)
+            t_val = truth_dict.get(mid_str)
+            if t_val is None and mid in truth_dict:
+                t_val = truth_dict[mid]
+            if t_val is None:
+                continue
+            if isinstance(t_val, str) and len(t_val) == 14 and t_val.isalpha() and t_val.isupper():
+                clean_truth[mid_str] = t_val
+            else:
+                c = _normalize_truth_cik(t_val)
+                if c:
+                    clean_truth[mid_str] = c
 
     for mid, group in df.groupby("molecule_id", sort=False):
         mid_str = str(mid)
@@ -3007,12 +3029,27 @@ def bootstrap_mrr_ci(
     """Computes paired 95% bootstrap confidence interval for MRR@25 using fast vectorized sampling."""
     scores_per_query = []
 
+    clean_truth: Dict[str, str] = {}
+    if truth_dict and "molecule_id" in df.columns:
+        for mid in df["molecule_id"].unique():
+            mid_str = str(mid)
+            t_val = truth_dict.get(mid_str)
+            if t_val is None and mid in truth_dict:
+                t_val = truth_dict[mid]
+            if t_val is None:
+                continue
+            if isinstance(t_val, str) and len(t_val) == 14 and t_val.isalpha() and t_val.isupper():
+                clean_truth[mid_str] = t_val
+            else:
+                c = _normalize_truth_cik(t_val)
+                if c:
+                    clean_truth[mid_str] = c
+
     for mid, group in df.groupby("molecule_id", sort=False):
-        if mid not in truth_dict:
+        mid_str = str(mid)
+        if mid_str not in clean_truth:
             continue
-        true_cik = _normalize_truth_cik(truth_dict[mid])
-        if not true_cik:
-            continue
+        true_cik = clean_truth[mid_str]
 
         sorted_group = group.sort_values(score_col, ascending=False)
         seen = set()
@@ -3055,18 +3092,38 @@ def compute_win_loss_tie(
     wins, losses, ties = 0, 0, 0
     r1_wins, r1_losses, r1_ties = 0, 0, 0
 
+    clean_truth: Dict[str, str] = {}
+    if truth_dict and "molecule_id" in df.columns:
+        for mid in df["molecule_id"].unique():
+            mid_str = str(mid)
+            t_val = truth_dict.get(mid_str)
+            if t_val is None and mid in truth_dict:
+                t_val = truth_dict[mid]
+            if t_val is None:
+                continue
+            if isinstance(t_val, str) and len(t_val) == 14 and t_val.isalpha() and t_val.isupper():
+                clean_truth[mid_str] = t_val
+            else:
+                c = _normalize_truth_cik(t_val)
+                if c:
+                    clean_truth[mid_str] = c
+
     for mid, group in df.groupby("molecule_id", sort=False):
-        if mid not in truth_dict:
+        mid_str = str(mid)
+        if mid_str not in clean_truth:
             continue
-        true_cik = _normalize_truth_cik(truth_dict[mid])
-        if not true_cik:
-            continue
+        true_cik = clean_truth[mid_str]
 
         def get_rank(col):
             sorted_g = group.sort_values(col, ascending=False)
             seen = set()
             ciks = []
-            for c in sorted_g["canon_ik14"]:
+            ciks_iterable = (
+                sorted_g["canon_ik14"]
+                if "canon_ik14" in sorted_g.columns
+                else [_get_canon_ik14(s) for s in sorted_g["smiles"]]
+            )
+            for c in ciks_iterable:
                 if c and c not in seen:
                     seen.add(c)
                     ciks.append(c)

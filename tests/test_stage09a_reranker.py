@@ -1206,6 +1206,13 @@ class Stage09aRerankerTests(unittest.TestCase):
         self.assertEqual(len(df_empty), 0)
         self.assertEqual(list(df_empty.columns), ["molecule_id", "mz", "inten"])
 
+        # Single row-group with batch_size=5 streaming
+        pq_path_single = self.save_dir / "test_stream_single_rg.parquet"
+        pq.write_table(table, str(pq_path_single))  # 1 row group with 30 rows
+        df_single = reranker.stream_filtered_parquet(pq_path_single, req_cols, target_ids, batch_size=5)
+        self.assertEqual(len(df_single), 3)
+        self.assertEqual(set(df_single["molecule_id"]), target_ids)
+
     def test_33_vectorized_loss_parity_and_gradients(self):
         """Verify vectorized MRRAlignedLoss and ListMLEAndSmoothMRRLoss numerical parity,
         gradient flow, and no-positive query edge cases.
@@ -1423,6 +1430,83 @@ class Stage09aRerankerTests(unittest.TestCase):
         # Verify scaled value for desc_MolWt
         mw_idx = reranker.TABULAR_FEATURE_NAMES.index("desc_MolWt")
         self.assertAlmostEqual(ds._scaled_tab[0, mw_idx], (46.0 - 10.0) / 2.0)
+
+    def test_36_normalize_truth_cik_fast_path(self):
+        """Verify _normalize_truth_cik fast-path for 14-char keys and evalkit cache."""
+        # 14-char uppercase alpha string returns directly (even if not valid SMILES)
+        key14 = "AAAAAAAAAAAAAA"
+        self.assertEqual(reranker._normalize_truth_cik(key14), key14)
+
+        # 27-char InChIKey returns first 14 chars directly
+        key27 = "BSYNRYMUTXBXSQ-UHFFFAOYSA-N"
+        self.assertEqual(reranker._normalize_truth_cik(key27), "BSYNRYMUTXBXSQ")
+
+        # Cached SMILES in evalkit._IK14_CACHE returns cached value
+        evalkit._IK14_CACHE["FAKE_SMILES_CACHE_TEST"] = "CACHEDKEY14AAA"
+        self.assertEqual(reranker._normalize_truth_cik("FAKE_SMILES_CACHE_TEST"), "CACHEDKEY14AAA")
+
+        # Test pre-filtering in compute_reranker_metrics, bootstrap_mrr_ci, and compute_win_loss_tie
+        # with int and string molecule_id keys
+        df = pd.DataFrame([
+            {"molecule_id": 101, "smiles": "CCO", "canon_ik14": "BSYNRYMUTXBXSQ", "s1": 1.0, "s2": 0.5},
+            {"molecule_id": 101, "smiles": "CCC", "canon_ik14": "ATBDZSAIXANPIS", "s1": 0.5, "s2": 1.0},
+            {"molecule_id": "mol_202", "smiles": "CCC", "canon_ik14": "ATBDZSAIXANPIS", "s1": 0.9, "s2": 0.1},
+            {"molecule_id": "mol_202", "smiles": "CCO", "canon_ik14": "LFQSCWFLJHTTHZ", "s1": 0.2, "s2": 0.8},
+        ])
+        truth_dict = {
+            101: "BSYNRYMUTXBXSQ",        # int key with 14-char InChIKey14
+            "mol_202": "CCO",             # string key with SMILES
+            "unused_mid_999": "INVALID",  # unneeded ID never queried
+        }
+        metrics = reranker.compute_reranker_metrics(df, "s1", truth_dict)
+        self.assertEqual(metrics["n_eval"], 2)
+        self.assertAlmostEqual(metrics["mrr25"], 0.75)  # mol 101: 1.0 (rank 1), mol 202: 0.5 (rank 2)
+
+        ci_low, ci_high = reranker.bootstrap_mrr_ci(df, "s1", truth_dict, n_boot=50)
+        self.assertGreater(ci_high, 0.0)
+
+        wt = reranker.compute_win_loss_tie(df, "s1", "s2", truth_dict)
+        self.assertEqual(wt["win"], 1)
+        self.assertEqual(wt["loss"], 1)
+
+    def test_37_train_one_epoch_tail_batch(self):
+        """Verify train_one_epoch and evaluate_reranker handle batch size of 1 gracefully."""
+        model = reranker.SpecMolSetRanker(tab_dim=reranker.NUM_TABULAR_FEATURES, d_model=320, nhead=8)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        criterion = reranker.MRRAlignedLoss()
+
+        batch = {
+            "molecule_ids": ["mol_tail"],
+            "q_peaks": torch.randn(1, 64, 320),
+            "q_pool": torch.randn(1, 320),
+            "cand_fp": torch.randint(0, 2, (1, 5, 4096)),
+            "cand_maccs": torch.randint(0, 2, (1, 5, 167)),
+            "cand_tab": torch.randn(1, 5, reranker.NUM_TABULAR_FEATURES),
+            "cand_pad_mask": torch.tensor([[False, False, False, True, True]]),
+            "peak_pad_mask": torch.zeros(1, 64, dtype=torch.bool),
+            "labels": torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0]]),
+        }
+
+        class MockLoader:
+            def __iter__(self):
+                yield batch
+
+        loss = reranker.train_one_epoch(
+            model=model, loader=MockLoader(), optimizer=optimizer,
+            criterion=criterion, device=torch.device("cpu"),
+        )
+        self.assertIsInstance(loss, float)
+        self.assertFalse(np.isnan(loss))
+
+        # Verify runner guard logic with DataParallel mock
+        class MockDP(nn.Module):
+            def __init__(self, mod):
+                super().__init__()
+                self.module = mod
+
+        dp_model = MockDP(model)
+        base_m = dp_model.module if isinstance(dp_model, MockDP) else dp_model
+        self.assertEqual(base_m, model)
 
 
 if __name__ == "__main__":

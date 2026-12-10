@@ -264,15 +264,16 @@ def build():
         train_clean = pd.read_parquet(paths['train'], columns=['molecule_id', 'smiles'])
         test_clean = pd.read_parquet(paths['test'], columns=['molecule_id'])
 
-        truth_dict = {}
-        for mid, smi in zip(train_clean['molecule_id'], train_clean['smiles']):
-            mid_str = str(mid).strip()
-            if mid_str not in truth_dict and pd.notna(smi):
-                truth_dict[mid_str] = str(smi).strip()
-
         test_ids = sorted(set(test_clean['molecule_id'].astype(str)))
         val_model_ids = [mid for mid, sp in split_map.items() if sp == 'val_model']
         val_rank_ids = [mid for mid, sp in split_map.items() if sp == 'val_rank']
+        val_targets = set(val_model_ids + val_rank_ids)
+
+        truth_dict = {}
+        for mid, smi in zip(train_clean['molecule_id'], train_clean['smiles']):
+            mid_str = str(mid).strip()
+            if mid_str in val_targets and mid_str not in truth_dict and pd.notna(smi):
+                truth_dict[mid_str] = str(smi).strip()
 
         print(f"Loaded {len(truth_dict)} truth labels | val_model: {len(val_model_ids)} | val_rank: {len(val_rank_ids)} | test: {len(test_ids)}")
         del train_clean, test_clean
@@ -402,20 +403,25 @@ def build():
         req_cols = ['molecule_id', 'mz', 'inten', 'precursor_mz', 'adduct', 'ce', 'instrument', 'polarity']
         target_ids = set(val_model_ids + val_rank_ids)
         train_spec = reranker.stream_filtered_parquet(paths['train'], req_cols, target_ids)
-        test_spec = pd.read_parquet(paths['test'], columns=req_cols)
-
-        all_spec = pd.concat([train_spec, test_spec], ignore_index=True)
-        del train_spec, test_spec
-        gc.collect()
-
         mol_pooled, mol_peaks = reranker.extract_spectral_embeddings(
-            encoder_model=encoder_model, spectra_df=all_spec, device=device,
+            encoder_model=encoder_model, spectra_df=train_spec, device=device,
             batch_size=CFG.get('embed_batch_size', 128), top_k_peaks=64
         )
-        print(f"Extracted spectral embeddings for {len(mol_pooled)} molecules.")
-        del all_spec, encoder_model
+        del train_spec
+        gc.collect()
+
+        test_spec = pd.read_parquet(paths['test'], columns=req_cols)
+        te_pooled, te_peaks = reranker.extract_spectral_embeddings(
+            encoder_model=encoder_model, spectra_df=test_spec, device=device,
+            batch_size=CFG.get('embed_batch_size', 128), top_k_peaks=64
+        )
+        del test_spec, encoder_model
+        mol_pooled.update(te_pooled)
+        mol_peaks.update(te_peaks)
+        del te_pooled, te_peaks
         torch.cuda.empty_cache()
         gc.collect()
+        print(f"Extracted spectral embeddings for {len(mol_pooled)} molecules.")
     ''')
 
     # 17. Model A (Seed 42)
@@ -515,6 +521,8 @@ def build():
     # 21. Attach predictions and compute query Z-scores
     code('''
     if not CFG['SMOKE_TEST']:
+        del mol_pooled, mol_peaks, fp_matrix, maccs_matrix, smi2idx
+        gc.collect()
         print("Attaching model predictions across splits...")
         for name, arr in (('nn_setrank_s42', oof_a42), ('nn_setrank_s1337', oof_a1337), ('nn_bilinear', oof_b), ('nn_listmle', oof_c)):
             fused_val_model[name] = arr

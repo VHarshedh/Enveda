@@ -541,16 +541,16 @@ class TestEvalCVHarness(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(scores)))
 
         # 2. Substitutes a zero fingerprint vector cached in fp_cache for the invalid SMILES
-        self.assertIn("INVALID_STRUCTURE", fp_cache)
-        packed_inv = fp_cache["INVALID_STRUCTURE"]
+        self.assertIn((cfg["fp_bits"], "INVALID_STRUCTURE"), fp_cache)
+        packed_inv = fp_cache[(cfg["fp_bits"], "INVALID_STRUCTURE")]
         self.assertEqual(packed_inv.dtype, np.uint8)
         unpacked_inv = np.unpackbits(packed_inv, count=cfg["fp_bits"]).astype(np.float32)
         np.testing.assert_array_equal(
             unpacked_inv,
             np.zeros((cfg["fp_bits"],), dtype=np.float32)
         )
-        self.assertIn("CCO", fp_cache)
-        unpacked_cco = np.unpackbits(fp_cache["CCO"], count=cfg["fp_bits"]).astype(np.float32)
+        self.assertIn((cfg["fp_bits"], "CCO"), fp_cache)
+        unpacked_cco = np.unpackbits(fp_cache[(cfg["fp_bits"], "CCO")], count=cfg["fp_bits"]).astype(np.float32)
         self.assertAlmostEqual(float(unpacked_cco[0]), 1.0)
 
         # 3. Subsequent call reuses fp_cache and does NOT re-invoke feat_handler for invalid SMILES
@@ -741,8 +741,8 @@ class TestEvalCVHarness(unittest.TestCase):
 
         # 1. Stored entries must be uint8 with packed size (fp_bits // 8 bytes)
         for s in cands:
-            self.assertIn(s, fp_cache)
-            packed = fp_cache[s]
+            self.assertIn((cfg["fp_bits"], s), fp_cache)
+            packed = fp_cache[(cfg["fp_bits"], s)]
             self.assertEqual(packed.dtype, np.uint8)
             self.assertEqual(len(packed), cfg["fp_bits"] // 8)
 
@@ -1297,6 +1297,96 @@ class TestEvalCVHarness(unittest.TestCase):
         self.assertEqual(len(scores_chunked), len(candidate_smiles))
         self.assertEqual(len(scores_unchunked), len(candidate_smiles))
         np.testing.assert_allclose(scores_chunked, scores_unchunked, rtol=1e-5, atol=1e-5)
+
+    def test_assemble_casmi_superpool_v2_mono_mass(self):
+        """Verify assemble_casmi_superpool normalizes mono_mass in v2_base without producing NaN/zero masses."""
+        v2_df = pd.DataFrame({
+            "mono_mass": [180.0634, 150.0528, 120.0423],
+            "key": ["KEY_A", "KEY_B", "KEY_C"],
+            "smiles": ["C(C1C(C(C(C(O1)O)O)O)O)O", "C1=CC=C(C=C1)O", "CCO"],
+            "src": ["v2", "v2", "v2"],
+        })
+        supp_df = pd.DataFrame({
+            "mass": [200.0813],
+            "key": ["KEY_D"],
+            "smiles": ["CCCC"],
+            "src": ["supp"],
+        })
+        pool = harness.assemble_casmi_superpool(v2_df, [supp_df])
+        self.assertEqual(len(pool.masses), 4)
+        self.assertTrue(np.all(pool.masses > 0.0), f"Masses contained zero/NaN: {pool.masses}")
+        # CandidatePool sorts masses in ascending order
+        self.assertAlmostEqual(float(pool.masses[0]), 120.0423, places=4)
+        self.assertTrue(any(abs(m - 180.0634) < 1e-4 for m in pool.masses))
+
+    def test_load_evaluation_slices_join_key_dtype_mismatch(self):
+        """Verify load_evaluation_slices handles dtype mismatch (int64 vs str/object) without ValueError."""
+        folds_df = pd.DataFrame({
+            "spectrum_id": [101, 102, 103],
+            "fold_identity": [0, 0, 1],
+        })
+        train_df = pd.DataFrame({
+            "spectrum_id": ["101", "102", "103"],
+            "molecule_id": ["m1", "m2", "m3"],
+            "smiles": ["CCO", "CCN", "c1ccccc1"],
+            "precursor_mz": [47.049, 46.065, 79.053],
+            "adduct": ["[M+H]+", "[M+H]+", "[M+H]+"],
+            "polarity": ["positive", "positive", "positive"],
+            "instrument_type": ["timsTOF", "timsTOF", "timsTOF"],
+        })
+        slices = harness.load_evaluation_slices(train_df, folds_df, None)
+        self.assertIn("fold0_all", slices)
+        self.assertEqual(len(slices["fold0_all"]), 2)
+
+    def test_load_fold0_train_streamed_iter_batches(self):
+        """Verify load_fold0_train_streamed correctly streams batches and filters to fold-0 rows."""
+        import tempfile
+        import pyarrow.parquet as pq
+        import pyarrow as pa
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            train_pq = Path(tmpdir) / "train.parquet"
+            data = pd.DataFrame({
+                "spectrum_id": [f"spec_{i}" for i in range(100)],
+                "molecule_id": [f"mol_{i % 20}" for i in range(100)],
+                "smiles": ["CCO" if i % 2 == 0 else "CCN" for i in range(100)],
+                "precursor_mz": [100.0 + i for i in range(100)],
+                "adduct": ["[M+H]+"] * 100,
+                "polarity": ["positive"] * 100,
+                "instrument_type": ["timsTOF"] * 100,
+                "collision_energy": [20.0] * 100,
+            })
+            tbl = pa.Table.from_pandas(data)
+            pq.write_table(tbl, train_pq, row_group_size=20)
+
+            folds_df = pd.DataFrame({
+                "spectrum_id": [f"spec_{i}" for i in range(100)],
+                "fold_identity": [0 if i < 35 else 1 for i in range(100)],
+            })
+
+            res_df = harness.load_fold0_train_streamed(train_pq, folds_df)
+            self.assertEqual(len(res_df), 35)
+            self.assertTrue(all(int(s.split("_")[1]) < 35 for s in res_df["spectrum_id"]))
+
+    def test_load_popularity_prior_maps_retains_raw_tautomer_keys_when_no_scorer_key(self):
+        """Verify compact popularity CSV without scorer_key retains all raw tautomer keys even with allowed_keys."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pop_csv = Path(tmpdir) / "pop_small.csv"
+            df = pd.DataFrame({
+                "inchikey14": ["TAUTO_KEY_RAW1", "TAUTO_KEY_RAW2", "CANON_KEY_1"],
+                "pop": [12.5, 4.2, 88.0],
+                "log1p_mesh": [1.0, 0.5, 2.0],
+            })
+            df.to_csv(pop_csv, index=False)
+
+            allowed_keys = {"CANON_KEY_1"}
+            pop_maps = harness.load_popularity_prior_maps(pop_csv, allowed_keys=allowed_keys)
+
+            self.assertIn("TAUTO_KEY_RAW1", pop_maps["raw_pop"])
+            self.assertIn("TAUTO_KEY_RAW2", pop_maps["raw_pop"])
+            self.assertIn("CANON_KEY_1", pop_maps["raw_pop"])
+            self.assertEqual(pop_maps["raw_pop"]["TAUTO_KEY_RAW1"], 12.5)
 
     def test_notebook_structure_and_cells(self):
         """Validate generated notebook schema and strict <60 line limit per code cell."""

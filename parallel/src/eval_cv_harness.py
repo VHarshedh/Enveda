@@ -466,7 +466,7 @@ def load_fold0_train_streamed(
     ]
     cols_to_read = [c for c in dict.fromkeys(required_candidates) if c and c in schema_names]
 
-    # Stream row-group by row-group filtering each group to fold-0 join keys
+    # Stream batch by batch filtering each batch to fold-0 join keys
     matching_dfs: List[pd.DataFrame] = []
     if fold0_keys is not None and len(fold0_keys) > 0 and join_key is not None:
         key_list = list(fold0_keys)
@@ -476,29 +476,29 @@ def load_fold0_train_streamed(
         except Exception:
             val_set = pa.array(list(key_set_str), type=pa.string())
 
-        for rg_idx in range(pf.num_row_groups):
-            rg_table = pf.read_row_group(rg_idx, columns=cols_to_read)
-            col_data = rg_table[join_key]
+        for batch in pf.iter_batches(batch_size=32768, columns=cols_to_read):
+            tbl = pa.Table.from_batches([batch])
+            col_data = tbl[join_key]
             try:
                 mask = pc.is_in(col_data, value_set=val_set)
-                filt_table = rg_table.filter(mask)
+                filt_table = tbl.filter(mask)
             except Exception:
                 try:
                     str_col = pc.cast(col_data, pa.string())
                     str_val_set = pa.array(list(key_set_str), type=pa.string())
                     mask = pc.is_in(str_col, value_set=str_val_set)
-                    filt_table = rg_table.filter(mask)
+                    filt_table = tbl.filter(mask)
                 except Exception:
                     col_series = col_data.to_pandas().astype(str)
                     mask_np = col_series.isin(key_set_str).values
-                    filt_table = rg_table.filter(pa.array(mask_np))
+                    filt_table = tbl.filter(pa.array(mask_np))
 
             if filt_table.num_rows > 0:
                 matching_dfs.append(filt_table.to_pandas())
     else:
-        for rg_idx in range(pf.num_row_groups):
-            rg_table = pf.read_row_group(rg_idx, columns=cols_to_read)
-            matching_dfs.append(rg_table.to_pandas())
+        for batch in pf.iter_batches(batch_size=32768, columns=cols_to_read):
+            tbl = pa.Table.from_batches([batch])
+            matching_dfs.append(tbl.to_pandas())
 
     if matching_dfs:
         train_f0 = pd.concat(matching_dfs, ignore_index=True)
@@ -573,6 +573,9 @@ def load_evaluation_slices(
                 )
         print(f"  [load_evaluation_slices] Filtered folds_df to {len(folds_f0)} fold-0 rows; joining on '{join_key}'")
         folds_f0_sub = folds_f0.drop_duplicates(subset=[join_key])
+        if folds_f0_sub[join_key].dtype != train_df[join_key].dtype:
+            folds_f0_sub = folds_f0_sub.assign(**{join_key: folds_f0_sub[join_key].astype(str)})
+            train_df = train_df.assign(**{join_key: train_df[join_key].astype(str)})
         if fold_col in train_df.columns and fold_col != join_key:
             train_cols = [c for c in train_df.columns if c != fold_col]
             merged = folds_f0_sub[[join_key, fold_col]].merge(train_df[train_cols], on=join_key, how="inner")
@@ -860,6 +863,16 @@ def assemble_casmi_superpool(
 
         if v2_base is not None and len(v2_base) > 0:
             base = v2_base
+            mass_found = None
+            for m_alias in ["mass", "mono_mass", "exact_mass"]:
+                if m_alias in base.columns:
+                    mass_found = m_alias
+                    break
+            if mass_found is not None and mass_found != "mass":
+                base = base.assign(mass=base[mass_found])
+            if "mass" in base.columns:
+                base = base.assign(mass=pd.to_numeric(base["mass"], errors="coerce").fillna(0.0))
+
             if "smiles" not in base.columns and "normalized_smiles" in base.columns:
                 base = base.assign(smiles=base["normalized_smiles"])
             if "key" not in base.columns:
@@ -869,7 +882,7 @@ def assemble_casmi_superpool(
                     base = base.assign(key=base["inchikey14"].astype(str))
                 elif "smiles" in base.columns:
                     base = base.assign(key=[canon_ik14(s) for s in base["smiles"]])
-            base_cols = [c for c in ["mass", "mono_mass", "exact_mass", "key", "smiles", "src"] if c in base.columns]
+            base_cols = [c for c in ["mass", "key", "smiles", "src"] if c in base.columns]
             base = base[base_cols]
             frames.append(base)
 
@@ -1622,14 +1635,28 @@ def batch_score_spectrum_model(
         chunk_smiles = candidate_smiles[st:st + step]
         packed_chunk = []
         for s in chunk_smiles:
-            if fp_cache is not None and s in fp_cache:
-                entry = fp_cache[s]
-                if isinstance(entry, np.ndarray) and entry.dtype == np.uint8:
-                    packed = entry
-                else:
-                    packed = np.packbits((np.asarray(entry, dtype=np.float32) > 0.5).astype(np.uint8))
-                    fp_cache[s] = packed
-            else:
+            cache_key = (fp_bits, s)
+            packed = None
+            if fp_cache is not None:
+                if cache_key in fp_cache:
+                    entry = fp_cache[cache_key]
+                    if isinstance(entry, np.ndarray) and entry.dtype == np.uint8 and len(entry) == (fp_bits + 7) // 8:
+                        packed = entry
+                    else:
+                        packed = np.packbits((np.asarray(entry, dtype=np.float32) > 0.5).astype(np.uint8))
+                        fp_cache[cache_key] = packed
+                elif s in fp_cache:
+                    entry = fp_cache[s]
+                    if isinstance(entry, np.ndarray) and entry.dtype == np.uint8 and len(entry) == (fp_bits + 7) // 8:
+                        packed = entry
+                        fp_cache[cache_key] = packed
+                    elif not isinstance(entry, np.ndarray) or entry.dtype != np.uint8:
+                        arr = np.asarray(entry, dtype=np.float32)
+                        if len(arr) == fp_bits:
+                            packed = np.packbits((arr > 0.5).astype(np.uint8))
+                            fp_cache[cache_key] = packed
+
+            if packed is None:
                 try:
                     if hasattr(feat_handler, "structure"):
                         res = feat_handler.structure(s, fp_bits)
@@ -1644,7 +1671,7 @@ def batch_score_spectrum_model(
 
                 packed = np.packbits((fp_arr > 0.5).astype(np.uint8))
                 if fp_cache is not None:
-                    fp_cache[s] = packed
+                    fp_cache[cache_key] = packed
             packed_chunk.append(packed)
 
         # Unpack the entire chunk in one vectorized call
@@ -1654,12 +1681,12 @@ def batch_score_spectrum_model(
         if str(dev) == "cuda" and torch.cuda.is_available():
             with torch.autocast("cuda", dtype=torch.float16):
                 M_chunk = model.encode_molecules(F_chunk)
-                cos_chunk = (Z.float() @ M_chunk.float().T)
-                fp_chunk = (P.float() @ F_chunk.T) / float(fp_bits)
         else:
             M_chunk = model.encode_molecules(F_chunk)
-            cos_chunk = Z @ M_chunk.T
-            fp_chunk = (P @ F_chunk.T) / float(fp_bits)
+
+        # Compute matmuls in float32 outside autocast
+        cos_chunk = (Z.float() @ M_chunk.float().T)
+        fp_chunk = (P.float() @ F_chunk.float().T) / float(fp_bits)
 
         combined_chunk = cos_chunk / temp + w_fp * fp_chunk
         chunk_mean = combined_chunk.mean(dim=0).cpu().numpy().astype(float)
@@ -1879,7 +1906,12 @@ def load_popularity_prior_maps(
     mesh_map: Dict[str, float] = {}
     syn_map: Dict[str, float] = {}
 
-    if allowed_keys is not None:
+    header_cols = list(pd.read_csv(p, nrows=0).columns)
+    has_scorer_key = "scorer_key" in header_cols
+    file_size = p.stat().st_size if p.is_file() else 0
+    should_filter = (allowed_keys is not None) and (has_scorer_key or file_size > 200_000_000)
+
+    if should_filter:
         key_set = set(str(k) for k in allowed_keys)
         for chunk in pd.read_csv(p, chunksize=500_000):
             raw_col = "inchikey14" if "inchikey14" in chunk.columns else chunk.columns[0]
